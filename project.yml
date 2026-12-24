@@ -1,0 +1,38 @@
+name: MyRimeKeyboard
+options:
+  bundleIdPrefix: com.custom.ime
+  deploymentTarget:
+    iOS: "16.0"
+
+targets:
+  MyRimeKeyboard:
+    type: application
+    platform: iOS
+    sources:
+      - path: HostApp
+        excludes: ["Info.plist"]
+    info:
+      path: HostApp/Info.plist
+    dependencies:
+      - target: KeyboardExtension
+        embed: true
+
+  KeyboardExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: KeyboardExtension
+        excludes: ["Info.plist", "SharedSupport"]
+      - path: KeyboardExtension/SharedSupport
+        type: folder
+    info:
+      path: KeyboardExtension/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.custom.ime.MyRimeKeyboard.keyboard
+        SWIFT_OBJC_BRIDGING_HEADER: KeyboardExtension/RimeBridge.h
+        CLANG_CXX_LANGUAGE_STANDARD: "c++17"
+        OTHER_LDFLAGS: ["-lc++"]
+    dependencies:
+      - framework: Frameworks/librime.xcframework
+        embed: false
