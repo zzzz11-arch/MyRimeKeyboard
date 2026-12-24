@@ -1,0 +1,82 @@
+name: Build Rime-Frost + Wanxiang IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download librime.xcframework (With Octagram)
+        run: |
+          mkdir -p Frameworks
+          # 请将下方链接替换为你从开源 Releases 页面复制的 librime.xcframework 压缩包直链
+          LIBRIME_ZIP_URL="https://github.com/imfuxiao/Hamster/archive/refs/tags/2.1.0.zip"
+          curl -L "$LIBRIME_ZIP_URL" -o librime.zip
+          unzip -oq librime.zip -d Frameworks_tmp
+          # 自动查找解压目录中的 librime.xcframework 并移动到 Frameworks/
+          FOUND_FW=$(find Frameworks_tmp -name "librime.xcframework" -type d | head -n 1)
+          cp -R "$FOUND_FW" Frameworks/librime.xcframework
+          rm -rf Frameworks_tmp librime.zip
+
+      - name: Download Rime-Frost & Wanxiang Model
+        run: |
+          mkdir -p KeyboardExtension/SharedSupport
+          
+          # 下载白霜拼音最新方案
+          curl -L https://github.com/gaboolic/rime-frost/releases/latest/download/rime-frost-schemas.zip -o frost.zip
+          unzip -oq frost.zip -d KeyboardExtension/SharedSupport
+          rm frost.zip
+          
+          # 动态派生模糊音版本方案
+          cp KeyboardExtension/SharedSupport/rime_frost.schema.yaml KeyboardExtension/SharedSupport/rime_frost_fuzzy.schema.yaml
+          sed -i '' 's/schema_id: rime_frost/schema_id: rime_frost_fuzzy/g' KeyboardExtension/SharedSupport/rime_frost_fuzzy.schema.yaml
+          sed -i '' 's/name: 白霜拼音/name: 白霜拼音（模糊音）/g' KeyboardExtension/SharedSupport/rime_frost_fuzzy.schema.yaml
+          
+          # 注入自定义配置
+          cp rime_configs/*.yaml KeyboardExtension/SharedSupport/
+          
+          # 下载万象 LTS 简体语法模型
+          curl -L https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram \
+            -o KeyboardExtension/SharedSupport/wanxiang-lts-zh-hans.gram
+
+      - name: Pre-compile Rime Binaries on Cloud
+        run: |
+          brew install --cask squirrel
+          DEPLOYER="/Library/Input Methods/Squirrel.app/Contents/MacOS/rime_deployer"
+          "$DEPLOYER" --build KeyboardExtension/SharedSupport KeyboardExtension/SharedSupport
+          rm -rf KeyboardExtension/SharedSupport/cn_dicts KeyboardExtension/SharedSupport/en_dicts
+
+      - name: Install XcodeGen & Generate Xcode Project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build Unsigned App
+        run: |
+          xcodebuild \
+            -project MyRimeKeyboard.xcodeproj \
+            -scheme MyRimeKeyboard \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            clean build
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/MyRimeKeyboard.app Payload/
+          zip -qr MyRimeKeyboard-Wanxiang-unsigned.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyRimeKeyboard-Wanxiang-IPA
+          path: MyRimeKeyboard-Wanxiang-unsigned.ipa
