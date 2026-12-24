@@ -36,3 +36,15 @@ targets:
     dependencies:
       - framework: Frameworks/librime.xcframework
         embed: false
+      - framework: Frameworks/boost_filesystem.xcframework
+        embed: false
+      - framework: Frameworks/libglog.xcframework
+        embed: false
+      - framework: Frameworks/libleveldb.xcframework
+        embed: false
+      - framework: Frameworks/libmarisa.xcframework
+        embed: false
+      - framework: Frameworks/libopencc.xcframework
+        embed: false
+      - framework: Frameworks/libyaml-cpp.xcframework
+        embed: false
