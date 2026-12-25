@@ -1055,17 +1055,16 @@ final class CustomKeyboardViewController: UIInputViewController {
         _ = rimeBridge.selectSchema(schemaId)
     }
 
-
     private func bridgeProcessKey(_ keyCode: Int32) -> Bool {
-        return rimeBridge.processKey(keyCode)
+        return rimeBridge.processKey(keyCode, modifiers: 0)
     }
 
     private func bridgeGetPreedit() -> String {
-        return rimeBridge.currentPreedit() ?? ""
+        return rimeBridge.preeditText() ?? ""
     }
 
     private func bridgeGetCandidates() -> [String] {
-        return rimeBridge.currentCandidates() ?? []
+        return rimeBridge.candidates()
     }
 
     private func bridgeGetCommitText() -> String? {
@@ -1073,10 +1072,11 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     private func bridgeSelectCandidate(at index: Int) {
-        rimeBridge.selectCandidate(at: Int32(index))
+        _ = rimeBridge.selectCandidate(atIndex: index)
     }
 
     private func bridgeClearComposition() {
         rimeBridge.clearComposition()
     }
+
 }
