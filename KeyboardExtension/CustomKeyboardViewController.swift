@@ -1072,7 +1072,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     private func bridgeSelectCandidate(at index: Int) {
-        _ = rimeBridge.selectCandidate(atIndex: index)
+        _ = rimeBridge.selectCandidate(at: index)
     }
 
     private func bridgeClearComposition() {
