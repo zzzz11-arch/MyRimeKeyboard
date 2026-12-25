@@ -11,8 +11,10 @@ targets:
     sources:
       - path: HostApp
         excludes: ["Info.plist"]
-    info:
-      path: HostApp/Info.plist
+    settings:
+      base:
+        INFOPLIST_FILE: HostApp/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
     dependencies:
       - target: KeyboardExtension
         embed: true
@@ -25,14 +27,14 @@ targets:
         excludes: ["Info.plist", "SharedSupport"]
       - path: KeyboardExtension/SharedSupport
         type: folder
-    info:
-      path: KeyboardExtension/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.custom.ime.MyRimeKeyboard.keyboard
         SWIFT_OBJC_BRIDGING_HEADER: KeyboardExtension/RimeBridge.h
         CLANG_CXX_LANGUAGE_STANDARD: "c++17"
         OTHER_LDFLAGS: ["-lc++"]
+        INFOPLIST_FILE: KeyboardExtension/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
     dependencies:
       - framework: Frameworks/librime.xcframework
         embed: false
