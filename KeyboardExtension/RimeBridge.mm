@@ -85,6 +85,26 @@
     }
     return result;
 }
+- (NSInteger)caretPosition {
+    RimeApi *api = rime_get_api();
+    if (!api || !self.sessionId) { return 0; }
+    RIME_STRUCT(RimeContext, context);
+    if (!api->get_context(self.sessionId, &context)) { return 0; }
+
+    NSInteger utf16Pos = 0;
+    if (context.composition.preedit && context.composition.cursor_pos > 0) {
+        int byteLen = context.composition.cursor_pos;
+        if (context.composition.length > 0 && byteLen > context.composition.length) {
+            byteLen = context.composition.length;
+        }
+        NSString *prefix = [[NSString alloc] initWithBytes:context.composition.preedit
+                                                    length:byteLen
+                                                  encoding:NSUTF8StringEncoding];
+        utf16Pos = prefix ? prefix.length : byteLen;
+    }
+    api->free_context(&context);
+    return utf16Pos;
+}
 
 - (nullable NSString *)consumeCommitText {
     RimeApi *api = rime_get_api();
