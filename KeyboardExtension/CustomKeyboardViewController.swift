@@ -276,8 +276,18 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     private func setupRimeEngine() {
+        let sharedDir = Bundle.main.path(forResource: "SharedSupport", ofType: nil)
+            ?? (Bundle.main.bundlePath + "/SharedSupport")
+
+        let docDir = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true).first
+            ?? NSTemporaryDirectory()
+        let userDir = (docDir as NSString).appendingPathComponent("RimeUser")
+        try? FileManager.default.createDirectory(atPath: userDir, withIntermediateDirectories: true, attributes: nil)
+
+        rimeBridge.start(withSharedDataDir: sharedDir, userDataDir: userDir)
         applyFuzzySchema()
     }
+
 
     private func setupTopBar() {
         topBar.translatesAutoresizingMaskIntoConstraints = false
@@ -1042,8 +1052,9 @@ final class CustomKeyboardViewController: UIInputViewController {
     // MARK: - RimeBridge 适配层（如编译报方法名不匹配，仅需修改下面 6 个方法）
     private func applyFuzzySchema() {
         let schemaId = settings.fuzzyPinyinEnabled ? "rime_frost_fuzzy" : "rime_frost"
-        rimeBridge.selectSchema(schemaId)
+        _ = rimeBridge.selectSchema(schemaId)
     }
+
 
     private func bridgeProcessKey(_ keyCode: Int32) -> Bool {
         return rimeBridge.processKey(keyCode)
