@@ -136,5 +136,30 @@
     }
     return list;
 }
+- (NSArray<NSString *> *)fetchCandidates:(NSInteger)limit {
+    RimeApi *api = rime_get_api();
+    if (!api || !self.sessionId || limit <= 0) { return @[]; }
+
+    NSMutableArray<NSString *> *list = [NSMutableArray array];
+    RimeCandidateListIterator iterator = {0};
+    if (api->candidate_list_begin(self.sessionId, &iterator)) {
+        while (api->candidate_list_next(&iterator) && (NSInteger)list.count < limit) {
+            if (iterator.candidate.text != NULL) {
+                NSString *text = [NSString stringWithUTF8String:iterator.candidate.text];
+                if (text) {
+                    [list addObject:text];
+                }
+            }
+        }
+        api->candidate_list_end(&iterator);
+    }
+    return list;
+}
+
+- (BOOL)selectCandidateGlobal:(NSInteger)index {
+    RimeApi *api = rime_get_api();
+    if (!api || !self.sessionId || index < 0) { return NO; }
+    return api->select_candidate(self.sessionId, (size_t)index) ? YES : NO;
+}
 
 @end
