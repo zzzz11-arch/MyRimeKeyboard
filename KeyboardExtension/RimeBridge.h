@@ -15,6 +15,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSInteger)caretPosition;
 - (nullable NSString *)consumeCommitText;
 - (NSArray<NSString *> *)candidates;
+- (NSArray<NSString *> *)fetchCandidates:(NSInteger)limit;
+- (BOOL)selectCandidateGlobal:(NSInteger)index;
+
 
 @end
 
