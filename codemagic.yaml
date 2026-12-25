@@ -59,7 +59,22 @@ workflows:
           fi
           xcodegen generate
 
-      - name: 5. Build Unsigned App
+      - name: 5. Verify Info.plist after XcodeGen
+        script: |
+          set -e
+          plutil -lint HostApp/Info.plist
+          plutil -lint KeyboardExtension/Info.plist
+          plutil -p KeyboardExtension/Info.plist
+
+          PKG_TYPE=$(/usr/libexec/PlistBuddy -c "Print :CFBundlePackageType" KeyboardExtension/Info.plist)
+          test "$PKG_TYPE" = 'XPC!'
+
+          EXT_POINT=$(/usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" KeyboardExtension/Info.plist)
+          test "$EXT_POINT" = "com.apple.keyboard-service"
+
+          /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPrincipalClass" KeyboardExtension/Info.plist
+
+      - name: 6. Build Unsigned App
         script: |
           xcodebuild \
             -project MyRimeKeyboard.xcodeproj \
@@ -73,11 +88,63 @@ workflows:
             CODE_SIGNING_ALLOWED=NO \
             clean build
 
-      - name: 6. Package IPA
+      - name: 7. Package IPA
         script: |
+          set -e
+          rm -rf Payload MyRimeKeyboard-Wanxiang-unsigned.ipa
           mkdir -p Payload
-          cp -r build/Build/Products/Release-iphoneos/MyRimeKeyboard.app Payload/
-          zip -qr MyRimeKeyboard-Wanxiang-unsigned.ipa Payload
+          cp -R build/Build/Products/Release-iphoneos/MyRimeKeyboard.app Payload/
+          zip -qry MyRimeKeyboard-Wanxiang-unsigned.ipa Payload
+          ls -lh MyRimeKeyboard-Wanxiang-unsigned.ipa
+
+      - name: 8. Verify Info.plist and Executable inside IPA
+        script: |
+          set -e
+          IPA="MyRimeKeyboard-Wanxiang-unsigned.ipa"
+          APP_INFO="Payload/MyRimeKeyboard.app/Info.plist"
+          EXT_APPEX="Payload/MyRimeKeyboard.app/PlugIns/KeyboardExtension.appex"
+          EXT_INFO="$EXT_APPEX/Info.plist"
+
+          test -f "$IPA"
+          unzip -p "$IPA" "$APP_INFO" > /tmp/host_info.plist
+          unzip -p "$IPA" "$EXT_INFO" > /tmp/ext_info.plist
+
+          echo "=== HostApp Info.plist ==="
+          plutil -p /tmp/host_info.plist
+          echo "=== KeyboardExtension Info.plist ==="
+          plutil -p /tmp/ext_info.plist
+
+          PKG_TYPE=$(/usr/libexec/PlistBuddy -c "Print :CFBundlePackageType" /tmp/ext_info.plist)
+          test "$PKG_TYPE" = 'XPC!'
+
+          EXT_POINT=$(/usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" /tmp/ext_info.plist)
+          test "$EXT_POINT" = "com.apple.keyboard-service"
+
+          EXT_CLASS=$(/usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPrincipalClass" /tmp/ext_info.plist)
+          echo "Resolved NSExtensionPrincipalClass: $EXT_CLASS"
+          case "$EXT_CLASS" in
+            *'$('*)
+              echo "ERROR: Unresolved build variable in NSExtensionPrincipalClass"
+              exit 1
+              ;;
+            *.CustomKeyboardViewController)
+              ;;
+            *)
+              echo "ERROR: Unexpected NSExtensionPrincipalClass: $EXT_CLASS"
+              exit 1
+              ;;
+          esac
+
+          EXT_EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" /tmp/ext_info.plist)
+          test -n "$EXT_EXEC"
+          test -s "$EXT_APPEX/$EXT_EXEC"
+
+          OPEN_ACCESS=$(/usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionAttributes:RequestsOpenAccess" /tmp/ext_info.plist)
+          echo "RequestsOpenAccess: $OPEN_ACCESS"
+
+          rm -f /tmp/host_info.plist /tmp/ext_info.plist
+          echo "ALL CHECKS PASSED"
+
     artifacts:
       - MyRimeKeyboard-Wanxiang-unsigned.ipa
       - "*.ipa"
