@@ -5,35 +5,70 @@ workflows:
     max_build_duration: 60
     environment:
       xcode: latest
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
     scripts:
-      - name: 1. 安装 XcodeGen 并生成 Xcode 工程
+      - name: 1. Fetch All Rime Frameworks from Hamster
         script: |
-          # 如果原 build-ipa.yml 中有下载 librime 或 rime-frost 词库的命令，请直接粘贴在此处上方
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/imfuxiao/Hamster.git hamster_tmp
+          cd hamster_tmp
+          git sparse-checkout set Frameworks
+          cd ..
+          mkdir -p Frameworks
+          cp -R hamster_tmp/Frameworks/*.xcframework Frameworks/
+          rm -rf hamster_tmp
+          ls -la Frameworks
+
+      - name: 2. Download Rime-Frost & Wanxiang Model
+        script: |
+          mkdir -p KeyboardExtension/SharedSupport
+
+          curl -L https://github.com/gaboolic/rime-frost/releases/latest/download/rime-frost-schemas.zip -o frost.zip
+          unzip -oq frost.zip -d KeyboardExtension/SharedSupport
+          rm frost.zip
+
+          cp KeyboardExtension/SharedSupport/rime_frost.schema.yaml KeyboardExtension/SharedSupport/rime_frost_fuzzy.schema.yaml
+          sed -i '' 's/schema_id: rime_frost/schema_id: rime_frost_fuzzy/g' KeyboardExtension/SharedSupport/rime_frost_fuzzy.schema.yaml
+          sed -i '' 's/name: 白霜拼音/name: 白霜拼音（模糊音）/g' KeyboardExtension/SharedSupport/rime_frost_fuzzy.schema.yaml
+
+          cp rime_configs/*.yaml KeyboardExtension/SharedSupport/
+
+          curl -L https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram \
+            -o KeyboardExtension/SharedSupport/wanxiang-lts-zh-hans.gram
+
+      - name: 3. Pre-compile Rime Binaries on Cloud
+        script: |
+          brew install --cask squirrel
+          DEPLOYER="/Library/Input Methods/Squirrel.app/Contents/MacOS/rime_deployer"
+          "$DEPLOYER" --build KeyboardExtension/SharedSupport KeyboardExtension/SharedSupport
+          rm -rf KeyboardExtension/SharedSupport/cn_dicts KeyboardExtension/SharedSupport/en_dicts
+
+      - name: 4. Install XcodeGen & Generate Xcode Project
+        script: |
           if ! command -v xcodegen &> /dev/null; then
             brew install xcodegen
           fi
           xcodegen generate
 
-      - name: 2. 无签名编译并打包 IPA
+      - name: 5. Build Unsigned App
         script: |
-          # 如原 build-ipa.yml 已写好完整的 xcodebuild 和打包命令，可直接整段替换下方内容
-          PROJ_FILE=$(ls -d *.xcodeproj | head -n 1)
-          SCHEME_NAME="${PROJ_FILE%.xcodeproj}"
-
-          xcodebuild -project "$PROJ_FILE" \
-            -scheme "$SCHEME_NAME" \
+          xcodebuild \
+            -project MyRimeKeyboard.xcodeproj \
+            -scheme MyRimeKeyboard \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            build
+            clean build
 
-          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+      - name: 6. Package IPA
+        script: |
           mkdir -p Payload
-          cp -R "$APP_PATH" Payload/
-          zip -r "${SCHEME_NAME}.ipa" Payload
+          cp -r build/Build/Products/Release-iphoneos/MyRimeKeyboard.app Payload/
+          zip -qr MyRimeKeyboard-Wanxiang-unsigned.ipa Payload
     artifacts:
+      - MyRimeKeyboard-Wanxiang-unsigned.ipa
       - "*.ipa"
-      - "build/**/*.ipa"
