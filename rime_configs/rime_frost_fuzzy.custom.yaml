@@ -41,6 +41,35 @@ patch:
     - derive/iang$/aing/
     - derive/iong$/oing/
     - derive/uan$/aun/
+    # 首键误触：翘舌音 zh/ch/sh 误触相邻键（如 xhang->zhang/chang/shang）
+    - derive/^zh/xh/
+    - derive/^zh/ah/
+    - derive/^ch/xh/
+    - derive/^ch/dh/
+    - derive/^ch/fh/
+    - derive/^ch/vh/
+    - derive/^sh/ah/
+    - derive/^sh/wh/
+    - derive/^sh/eh/
+    - derive/^sh/dh/
+    - derive/^sh/xh/
+    # 首键误触：j/q/x 后接非法 a/e/o（如 xao->zao/cao/sao/dao, jao->hao/kao/nao/mao）
+    - derive/^([zcsd])([aeo])/x$2/
+    - derive/^([hknm])([aeo])/j$2/
+    - derive/^([ws])([aoe])/q$2/
+    # 首键误触：g/k/h/f/w 后接非法 i（如 gian->tian/bian, fian->dian/tian, wiang->qiang）
+    - derive/^([tby])i/gi/
+    - derive/^([jlm])i/ki/
+    - derive/^([jnby])i/hi/
+    - derive/^([dt])i/fi/
+    - derive/^([qs])i/wi/
+    # 首键误触：z/c/s 后接非法齐齿呼复韵母（如 ziang/ciang/siang->xiang）
+    - derive/^x(i[aeoun])/z$1/
+    - derive/^x(i[aeoun])/c$1/
+    - derive/^([xd])(i[aeoun])/s$2/
+    # 首键误触：非法声母 v（如 vang->cang/fang/gang/bang）
+    - derive/^([cfgb])([aeioun])/v$2/
+
 
   translator/enable_user_dict: true
   translator/enable_sentence: true
