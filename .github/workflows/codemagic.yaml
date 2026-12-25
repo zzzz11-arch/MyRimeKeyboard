@@ -1,0 +1,39 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Build Rime-Frost + Wanxiang IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: 1. 安装 XcodeGen 并生成 Xcode 工程
+        script: |
+          # 如果原 build-ipa.yml 中有下载 librime 或 rime-frost 词库的命令，请直接粘贴在此处上方
+          if ! command -v xcodegen &> /dev/null; then
+            brew install xcodegen
+          fi
+          xcodegen generate
+
+      - name: 2. 无签名编译并打包 IPA
+        script: |
+          # 如原 build-ipa.yml 已写好完整的 xcodebuild 和打包命令，可直接整段替换下方内容
+          PROJ_FILE=$(ls -d *.xcodeproj | head -n 1)
+          SCHEME_NAME="${PROJ_FILE%.xcodeproj}"
+
+          xcodebuild -project "$PROJ_FILE" \
+            -scheme "$SCHEME_NAME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r "${SCHEME_NAME}.ipa" Payload
+    artifacts:
+      - "*.ipa"
+      - "build/**/*.ipa"
