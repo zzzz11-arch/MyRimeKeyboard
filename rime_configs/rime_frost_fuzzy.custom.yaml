@@ -16,7 +16,6 @@ patch:
     - derive/uang$/uan/
     - derive/^n/l/
     - derive/^l/n/
-      speller/algebra/+:
     # 后鼻音 n 误触 b / m（如 yobg->yong, shemg->sheng）
     - derive/([aeio])ng$/$1bg/
     - derive/([aeio])ng$/$1mg/
