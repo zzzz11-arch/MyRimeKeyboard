@@ -207,8 +207,8 @@ private final class CandidateBarView: UIView {
     private var visibleCount: Int = 0
     private var offsetX: CGFloat = 0
     private var contentWidth: CGFloat = 0
-    private let candidateFont = UIFont.systemFont(ofSize: 21, weight: .regular)
-    private let arrowHitWidth: CGFloat = 56
+    private let candidateFont = UIFont.systemFont(ofSize: 20, weight: .regular)
+    private let arrowHitWidth: CGFloat = 48
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -240,12 +240,14 @@ private final class CandidateBarView: UIView {
     private func ensurePoolSize(_ target: Int) {
         while buttonPool.count < target {
             let idx = buttonPool.count
-            let btn = UIButton(type: .system)
+            let btn = UIButton(type: .custom)
             btn.titleLabel?.font = candidateFont
             btn.setTitleColor(.label, for: .normal)
+            btn.setTitleColor(UIColor.label.withAlphaComponent(0.45), for: .highlighted)
             btn.tag = idx
             btn.isHidden = true
             btn.addTarget(self, action: #selector(handleTap(_:)), for: .touchUpInside)
+
 
             if idx == 0 {
                 btn.backgroundColor = UIColor { trait in
@@ -295,8 +297,10 @@ private final class CandidateBarView: UIView {
                     btn.isHidden = true
                 }
             }
+            self.setNeedsLayout()
+            self.layoutIfNeeded()
         }
-        setNeedsLayout()
+
     }
 
     override func layoutSubviews() {
@@ -306,15 +310,15 @@ private final class CandidateBarView: UIView {
         dividerView.frame = CGRect(x: bounds.width - arrowHitWidth, y: 12, width: 0.5, height: max(0, h - 24))
         expandButton.frame = CGRect(x: bounds.width - arrowHitWidth, y: 0, width: arrowHitWidth, height: h)
 
-        var x: CGFloat = 8
+        var x: CGFloat = 6
         for idx in 0..<visibleCount {
             let btn = buttonPool[idx]
             let title = btn.title(for: .normal) ?? ""
             let textW = ceil((title as NSString).size(withAttributes: [.font: candidateFont]).width)
             let btnH: CGFloat = idx == 0 ? min(h - 8, 40) : min(h - 8, 38)
-            let btnW: CGFloat = idx == 0 ? max(50, textW + 26) : (textW + 20)
+            let btnW: CGFloat = idx == 0 ? max(40, textW + 16) : (textW + 15)
             btn.frame = CGRect(x: x, y: (h - btnH) * 0.5, width: btnW, height: btnH)
-            x += btnW + 8
+            x += btnW + 2
         }
         contentWidth = max(x + 6, clipContainer.bounds.width)
         let minOffset = min(0, clipContainer.bounds.width - contentWidth)
