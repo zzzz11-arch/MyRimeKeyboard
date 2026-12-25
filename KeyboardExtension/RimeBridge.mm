@@ -140,6 +140,20 @@
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId || limit <= 0) { return @[]; }
 
+    BOOL movedToEnd = NO;
+    size_t savedCaret = 0;
+    if (api->get_input && api->get_caret_pos && api->set_caret_pos) {
+        const char *rawInput = api->get_input(self.sessionId);
+        if (rawInput != NULL) {
+            size_t totalLen = strlen(rawInput);
+            savedCaret = api->get_caret_pos(self.sessionId);
+            if (savedCaret < totalLen) {
+                api->set_caret_pos(self.sessionId, totalLen);
+                movedToEnd = YES;
+            }
+        }
+    }
+
     NSMutableArray<NSString *> *list = [NSMutableArray array];
     RimeCandidateListIterator iterator = {0};
     if (api->candidate_list_begin(self.sessionId, &iterator)) {
@@ -153,14 +167,28 @@
         }
         api->candidate_list_end(&iterator);
     }
+
+    if (movedToEnd) {
+        api->set_caret_pos(self.sessionId, savedCaret);
+    }
     return list;
 }
 
 - (BOOL)selectCandidateGlobal:(NSInteger)index {
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId || index < 0) { return NO; }
+    if (api->get_input && api->get_caret_pos && api->set_caret_pos) {
+        const char *rawInput = api->get_input(self.sessionId);
+        if (rawInput != NULL) {
+            size_t totalLen = strlen(rawInput);
+            if (api->get_caret_pos(self.sessionId) < totalLen) {
+                api->set_caret_pos(self.sessionId, totalLen);
+            }
+        }
+    }
     return api->select_candidate(self.sessionId, (size_t)index) ? YES : NO;
 }
+
 - (RimeSnapshot *)fetchSnapshot:(NSInteger)limit {
     RimeSnapshot *snap = [[RimeSnapshot alloc] init];
     snap.preeditText = @"";
@@ -195,6 +223,20 @@
         api->free_context(&context);
     }
 
+    BOOL movedToEnd = NO;
+    size_t savedCaret = 0;
+    if (snap.preeditText.length > 0 && api->get_input && api->get_caret_pos && api->set_caret_pos) {
+        const char *rawInput = api->get_input(self.sessionId);
+        if (rawInput != NULL) {
+            size_t totalLen = strlen(rawInput);
+            savedCaret = api->get_caret_pos(self.sessionId);
+            if (savedCaret < totalLen) {
+                api->set_caret_pos(self.sessionId, totalLen);
+                movedToEnd = YES;
+            }
+        }
+    }
+
     if (snap.preeditText.length > 0 && limit > 0) {
         NSMutableArray<NSString *> *list = [NSMutableArray arrayWithCapacity:(NSUInteger)limit];
         RimeCandidateListIterator iterator = {0};
@@ -212,9 +254,12 @@
         snap.candidates = list;
     }
 
+    if (movedToEnd) {
+        api->set_caret_pos(self.sessionId, savedCaret);
+    }
+
     return snap;
 }
-
 @end
 
 @implementation RimeSnapshot
