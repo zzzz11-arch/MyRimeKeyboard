@@ -161,5 +161,61 @@
     if (!api || !self.sessionId || index < 0) { return NO; }
     return api->select_candidate(self.sessionId, (size_t)index) ? YES : NO;
 }
+- (RimeSnapshot *)fetchSnapshot:(NSInteger)limit {
+    RimeSnapshot *snap = [[RimeSnapshot alloc] init];
+    snap.preeditText = @"";
+    snap.candidates = @[];
 
+    RimeApi *api = rime_get_api();
+    if (!api || !self.sessionId) { return snap; }
+
+    RIME_STRUCT(RimeCommit, commit);
+    if (api->get_commit(self.sessionId, &commit)) {
+        if (commit.text != NULL) {
+            snap.commitText = [NSString stringWithUTF8String:commit.text];
+        }
+        api->free_commit(&commit);
+    }
+
+    RIME_STRUCT(RimeContext, context);
+    if (api->get_context(self.sessionId, &context)) {
+        if (context.composition.preedit != NULL) {
+            snap.preeditText = [NSString stringWithUTF8String:context.composition.preedit] ?: @"";
+            if (context.composition.cursor_pos > 0) {
+                int byteLen = context.composition.cursor_pos;
+                if (context.composition.length > 0 && byteLen > context.composition.length) {
+                    byteLen = context.composition.length;
+                }
+                NSString *prefix = [[NSString alloc] initWithBytes:context.composition.preedit
+                                                            length:byteLen
+                                                          encoding:NSUTF8StringEncoding];
+                snap.caretPosition = prefix ? prefix.length : byteLen;
+            }
+        }
+        api->free_context(&context);
+    }
+
+    if (snap.preeditText.length > 0 && limit > 0) {
+        NSMutableArray<NSString *> *list = [NSMutableArray arrayWithCapacity:(NSUInteger)limit];
+        RimeCandidateListIterator iterator = {0};
+        if (api->candidate_list_begin(self.sessionId, &iterator)) {
+            while (api->candidate_list_next(&iterator) && (NSInteger)list.count < limit) {
+                if (iterator.candidate.text != NULL) {
+                    NSString *text = [NSString stringWithUTF8String:iterator.candidate.text];
+                    if (text) {
+                        [list addObject:text];
+                    }
+                }
+            }
+            api->candidate_list_end(&iterator);
+        }
+        snap.candidates = list;
+    }
+
+    return snap;
+}
+
+@end
+
+@implementation RimeSnapshot
 @end
