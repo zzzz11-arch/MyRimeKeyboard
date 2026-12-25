@@ -15,10 +15,18 @@ workflows:
           cd hamster_tmp
           git sparse-checkout set Frameworks
           cd ..
-          mkdir -p Frameworks
+          mkdir -p Frameworks/include
           cp -R hamster_tmp/Frameworks/*.xcframework Frameworks/
           rm -rf hamster_tmp
-          ls -la Frameworks
+
+          RIME_HEADER=$(find Frameworks -name "rime_api.h" | head -n 1)
+          if [ -n "$RIME_HEADER" ]; then
+            cp -R "$(dirname "$RIME_HEADER")"/* Frameworks/include/
+          else
+            curl -fL https://raw.githubusercontent.com/rime/librime/master/src/rime_api.h \
+              -o Frameworks/include/rime_api.h
+          fi
+          ls -la Frameworks Frameworks/include
 
       - name: 2. Download Rime-Frost & Wanxiang Model
         script: |
@@ -59,6 +67,7 @@ workflows:
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
+            HEADER_SEARCH_PATHS='$(inherited) $(PROJECT_DIR)/Frameworks/include' \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
