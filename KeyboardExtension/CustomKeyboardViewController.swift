@@ -10,6 +10,8 @@ final class KeyboardSettings {
         static let dynamicHitbox = "com.custom.ime.dynamicHitboxEnabled"
         static let adjacentCorrection = "com.custom.ime.adjacentCorrectionEnabled"
         static let skipFirstKeyCorrection = "com.custom.ime.skipFirstKeyCorrection"
+        static let emojiSuggestion = "com.custom.ime.emojiSuggestionEnabled"
+
     }
 
     var fuzzyPinyinEnabled: Bool {
@@ -30,6 +32,10 @@ final class KeyboardSettings {
     var skipFirstKeyCorrection: Bool {
         get { defaults.object(forKey: Key.skipFirstKeyCorrection) as? Bool ?? true }
         set { defaults.set(newValue, forKey: Key.skipFirstKeyCorrection) }
+    }
+    var emojiSuggestionEnabled: Bool {
+        get { defaults.object(forKey: Key.emojiSuggestion) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Key.emojiSuggestion) }
     }
 }
 
@@ -75,6 +81,219 @@ final class ClipboardStore {
     }
 }
 
+// MARK: - 离线 Emoji 表情联想词典（支持 SharedSupport/emoji.txt 扩展）
+final class EmojiLookup {
+    static let shared = EmojiLookup()
+    private var map: [String: [String]] = [:]
+
+    private init() {
+        loadStarterTable()
+        loadExternalTableIfPresent()
+    }
+
+    func emojis(for word: String) -> [String] {
+        return map[word] ?? []
+    }
+
+    /// 若在 SharedSupport 中放入外部 emoji.txt（每行格式：火箭 🚀），自动追加加载
+    private func loadExternalTableIfPresent() {
+        let path = Bundle.main.path(forResource: "emoji", ofType: "txt", inDirectory: "SharedSupport")
+            ?? (Bundle.main.bundlePath + "/SharedSupport/emoji.txt")
+        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return }
+        for line in content.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: " ")
+            guard parts.count >= 2 else { continue }
+            let word = String(parts[0])
+            let emoji = String(parts[1])
+            var list = map[word] ?? []
+            if !list.contains(emoji) {
+                list.append(emoji)
+                map[word] = list
+            }
+        }
+    }
+
+    private func loadStarterTable() {
+        let entries: [([String], String)] = [
+            // 常用高热与自然天气
+            (["火箭", "发射", "起飞"], "🚀"),
+            (["火", "着火", "爆火", "热门", "红火"], "🔥"),
+            (["太阳", "晴天", "阳光", "晴"], "☀️"),
+            (["月亮", "赏月", "晚安"], "🌙"),
+            (["星星", "星", "闪亮"], "⭐"),
+            (["云", "多云", "白云"], "☁️"),
+            (["雨", "下雨", "暴雨"], "🌧️"),
+            (["雪", "下雪", "雪花"], "❄️"),
+            (["闪电", "雷", "打雷"], "⚡"),
+            (["彩虹"], "🌈"),
+            (["水", "水滴", "流汗"], "💧"),
+            (["花", "鲜花", "樱花"], "🌸"),
+            (["玫瑰", "玫瑰花"], "🌹"),
+            (["向日葵"], "🌻"),
+            (["树", "大树"], "🌳"),
+            (["圣诞节", "圣诞树", "圣诞"], "🎄"),
+
+            // 情绪与人脸表情
+            (["哈哈", "哈哈哈", "笑", "开心", "高兴", "快乐"], "😄"),
+            (["笑哭", "笑死", "破防"], "😂"),
+            (["微笑", "呵呵"], "🙂"),
+            (["偷笑", "坏笑", "嘿嘿"], "😏"),
+            (["喜欢", "色", "花痴", "好看"], "😍"),
+            (["亲亲", "么么哒", "吻"], "😘"),
+            (["酷", "帅", "墨镜"], "😎"),
+            (["害羞", "脸红"], "😳"),
+            (["思考", "想想", "疑问"], "🤔"),
+            (["无语", "沉默", "面无表情"], "😑"),
+            (["汗", "尴尬", "擦汗"], "😅"),
+            (["哭", "难过", "伤心", "呜呜", "大哭"], "😭"),
+            (["生气", "愤怒", "气死", "滚"], "😡"),
+            (["惊讶", "震惊", "卧槽", "天哪"], "😱"),
+            (["睡觉", "困", "睡了", "犯困"], "😴"),
+            (["生病", "发烧", "感冒"], "🤒"),
+            (["口罩"], "😷"),
+            (["吐", "恶心", "呕吐"], "🤮"),
+            (["闭嘴", "嘘"], "🤫"),
+            (["晕", "头晕"], "😵"),
+
+            // 手势与互动
+            (["赞", "点赞", "棒", "厉害", "牛", "优秀", "强"], "👍"),
+            (["踩", "差评", "不行"], "👎"),
+            (["好的", "可以", "没问题"], "👌"),
+            (["鼓掌", "掌声", "啪啪啪"], "👏"),
+            (["拜托", "祈祷", "感谢", "谢谢", "保佑"], "🙏"),
+            (["握手", "合作", "成交"], "🤝"),
+            (["加油", "冲", "健身", "力量"], "💪"),
+            (["耶", "胜利", "剪刀手"], "✌️"),
+            (["再见", "拜拜", "挥手"], "👋"),
+            (["爱心", "爱", "爱你", "心", "心动"], "❤️"),
+            (["心碎"], "💔"),
+
+            // 动物
+            (["猫", "猫咪", "小猫", "布偶猫"], "🐱"),
+            (["狗", "狗狗", "小狗", "汪"], "🐶"),
+            (["猪", "小猪"], "🐷"),
+            (["兔", "兔子", "小兔"], "🐰"),
+            (["熊", "小熊"], "🐻"),
+            (["熊猫"], "🐼"),
+            (["牛", "小牛"], "🐮"),
+            (["虎", "老虎"], "🐯"),
+            (["龙"], "🐉"),
+            (["蛇"], "🐍"),
+            (["马"], "🐴"),
+            (["羊"], "🐑"),
+            (["猴", "猴子"], "🐵"),
+            (["鸡"], "🐔"),
+            (["鱼", "摸鱼"], "🐟"),
+            (["鸟", "小鸟"], "🐦"),
+            (["蝴蝶"], "🦋"),
+
+            // 饮食
+            (["咖啡", "美式", "拿铁"], "☕"),
+            (["茶", "喝茶", "绿茶"], "🍵"),
+            (["奶茶"], "🧋"),
+            (["啤酒", "喝酒"], "🍺"),
+            (["干杯", "碰杯"], "🍻"),
+            (["红酒"], "🍷"),
+            (["蛋糕", "生日", "生日快乐"], "🎂"),
+            (["苹果"], "🍎"),
+            (["西瓜", "吃瓜"], "🍉"),
+            (["草莓"], "🍓"),
+            (["桃子", "桃"], "🍑"),
+            (["香蕉"], "🍌"),
+            (["葡萄"], "🍇"),
+            (["橘子", "橙子"], "🍊"),
+            (["柠檬", "酸"], "🍋"),
+            (["汉堡"], "🍔"),
+            (["披萨"], "🍕"),
+            (["薯条"], "🍟"),
+            (["面", "面条", "拉面", "米线"], "🍜"),
+            (["饭", "米饭", "吃饭", "干饭"], "🍚"),
+            (["饺子"], "🥟"),
+            (["火锅"], "🍲"),
+            (["冰淇淋", "雪糕"], "🍦"),
+            (["巧克力"], "🍫"),
+            (["糖", "糖果"], "🍬"),
+
+            // 交通与地点
+            (["车", "汽车", "开车"], "🚗"),
+            (["出租车", "打车"], "🚕"),
+            (["公交", "公交车", "大巴"], "🚌"),
+            (["火车", "高铁", "动车"], "🚄"),
+            (["地铁"], "🚇"),
+            (["飞机", "航班", "出差"], "✈️"),
+            (["船", "轮船"], "🚢"),
+            (["自行车", "骑车"], "🚲"),
+            (["摩托车", "电驴", "电动车"], "🏍️"),
+            (["家", "回家", "房子"], "🏠"),
+            (["公司", "上班", "办公室"], "🏢"),
+            (["医院"], "🏥"),
+            (["学校"], "🏫"),
+            (["酒店"], "🏨"),
+            (["地球", "世界"], "🌍"),
+
+            // 财务、节日与日常物品
+            (["钱", "发财", "有钱", "赚钱"], "💰"),
+            (["红包"], "🧧"),
+            (["礼物", "送礼"], "🎁"),
+            (["气球"], "🎈"),
+            (["恭喜", "庆祝", "祝贺", "太好了"], "🎉"),
+            (["烟花", "新年"], "🎆"),
+            (["奖杯", "冠军"], "🏆"),
+            (["金牌", "第一"], "🥇"),
+            (["足球"], "⚽"),
+            (["篮球"], "🏀"),
+            (["羽毛球"], "🏸"),
+            (["乒乓球"], "🏓"),
+            (["游泳"], "🏊"),
+            (["跑步"], "🏃"),
+            (["游戏", "打游戏", "开黑"], "🎮"),
+            (["音乐", "听歌"], "🎵"),
+            (["唱歌", "演唱会"], "🎤"),
+            (["电影", "看电影"], "🎬"),
+            (["拍照", "相机"], "📷"),
+            (["手机", "电话"], "📱"),
+            (["电脑"], "💻"),
+            (["邮件", "邮箱"], "📧"),
+            (["书", "看书", "学习"], "📖"),
+            (["日历", "日程"], "📅"),
+            (["时间", "闹钟", "迟到"], "⏰"),
+            (["钥匙"], "🔑"),
+            (["锁", "密码"], "🔒"),
+            (["想法", "灵感", "灯泡"], "💡"),
+            (["垃圾"], "🗑️"),
+            (["电池", "充电", "没电"], "🔋"),
+            (["药", "吃药"], "💊"),
+            (["眼镜"], "👓"),
+            (["衣服"], "👕"),
+            (["鞋", "鞋子"], "👟"),
+            (["皇冠"], "👑"),
+            (["钻石"], "💎"),
+            (["戒指", "结婚"], "💍"),
+
+            // 常用符号与趣味
+            (["警告", "注意", "危险"], "⚠️"),
+            (["禁止", "严禁"], "🚫"),
+            (["对", "完成", "通过", "确认"], "✅"),
+            (["错", "错误", "失败"], "❌"),
+            (["问号"], "❓"),
+            (["满分", "百分百"], "💯"),
+            (["炸弹", "爆炸", "炸了"], "💣"),
+            (["便便", "屎"], "💩"),
+            (["鬼"], "👻"),
+            (["机器人"], "🤖")
+        ]
+
+        for (words, emoji) in entries {
+            for word in words {
+                var list = map[word] ?? []
+                if !list.contains(emoji) {
+                    list.append(emoji)
+                    map[word] = list
+                }
+            }
+        }
+    }
+}
 // MARK: - 汉字首笔画查询（1=一横 2=丨竖 3=丿撇 4=丶点 5=乛折）
 final class FirstStrokeLookup {
     static let shared = FirstStrokeLookup()
@@ -818,6 +1037,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var currentPreedit: String = ""
     private var currentLexiconMatches: [String] = []
     private var currentRimeCandidates: [String] = []
+    private var currentEmojiMatches: [String] = []
     private var displayCandidates: [String] = []
 
     // iOS 系统自定义短语缓存
@@ -1786,14 +2006,28 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     private func rebuildDisplayCandidates() {
+        var base: [String]
         if currentLexiconMatches.isEmpty {
-            displayCandidates = currentRimeCandidates
+            base = currentRimeCandidates
         } else {
             let lexSet = Set(currentLexiconMatches)
             let filteredRime = currentRimeCandidates.filter { !lexSet.contains($0) }
-            displayCandidates = currentLexiconMatches + filteredRime
+            base = currentLexiconMatches + filteredRime
         }
+
+        if settings.emojiSuggestionEnabled, let firstWord = base.first {
+            let emojis = EmojiLookup.shared.emojis(for: firstWord)
+            currentEmojiMatches = emojis.filter { !base.contains($0) }
+            if !currentEmojiMatches.isEmpty {
+                base.insert(contentsOf: currentEmojiMatches, at: 1)
+            }
+        } else {
+            currentEmojiMatches = []
+        }
+
+        displayCandidates = base
     }
+
 
     private func clearComposingUI() {
         rimeBridge.clearComposition()
@@ -1802,6 +2036,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         currentPreedit = ""
         currentLexiconMatches = []
         currentRimeCandidates = []
+        currentEmojiMatches = []
         displayCandidates = []
         if isCandidatesExpanded {
             setExpandedCandidates(false)
@@ -1814,18 +2049,20 @@ final class CustomKeyboardViewController: UIInputViewController {
         guard index >= 0 && index < displayCandidates.count else { return }
         triggerFeedback()
 
-        if index < currentLexiconMatches.count {
-            let phrase = currentLexiconMatches[index]
+        let selectedWord = displayCandidates[index]
+
+        if index < currentLexiconMatches.count || currentEmojiMatches.contains(selectedWord) {
             clearComposingUI()
-            textDocumentProxy.insertText(phrase)
+            textDocumentProxy.insertText(selectedWord)
             return
         }
 
-        let selectedWord = displayCandidates[index]
-        let rimeIndex = currentRimeCandidates.firstIndex(of: selectedWord) ?? (index - currentLexiconMatches.count)
+        let rimeIndex = currentRimeCandidates.firstIndex(of: selectedWord)
+            ?? max(0, index - currentLexiconMatches.count - currentEmojiMatches.count)
         _ = rimeBridge.selectCandidateGlobal(rimeIndex)
         syncStateFromRime()
     }
+
 
     private func refreshTopBarState() {
         let isComposing = !currentPreedit.isEmpty || !displayCandidates.isEmpty
@@ -1980,6 +2217,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         stack.addArrangedSubview(makeToggleRow("动态按键区（合法拼音吸附）", isOn: settings.dynamicHitboxEnabled, action: #selector(toggleDynamic(_:))))
         stack.addArrangedSubview(makeToggleRow("邻键纠错（无候选自动试邻键）", isOn: settings.adjacentCorrectionEnabled, action: #selector(toggleAdjacent(_:))))
         stack.addArrangedSubview(makeToggleRow("首键不参与纠错", isOn: settings.skipFirstKeyCorrection, action: #selector(toggleSkipFirst(_:))))
+        stack.addArrangedSubview(makeToggleRow("Emoji 表情联想（候选第 2 位）", isOn: settings.emojiSuggestionEnabled, action: #selector(toggleEmoji(_:))))
 
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: settingsOverlay.topAnchor, constant: 16),
@@ -2019,6 +2257,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     @objc private func toggleDynamic(_ sender: UISwitch) { settings.dynamicHitboxEnabled = sender.isOn }
     @objc private func toggleAdjacent(_ sender: UISwitch) { settings.adjacentCorrectionEnabled = sender.isOn }
     @objc private func toggleSkipFirst(_ sender: UISwitch) { settings.skipFirstKeyCorrection = sender.isOn }
+    @objc private func toggleEmoji(_ sender: UISwitch) { settings.emojiSuggestionEnabled = sender.isOn }
 
     private func triggerFeedback() {
         impactFeedback.impactOccurred()
