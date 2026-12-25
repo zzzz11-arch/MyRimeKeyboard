@@ -30,7 +30,7 @@ final class KeyboardSettings {
     }
 
     var skipFirstKeyCorrection: Bool {
-        get { defaults.object(forKey: Key.skipFirstKeyCorrection) as? Bool ?? true }
+        get { defaults.object(forKey: Key.skipFirstKeyCorrection) as? Bool ?? false }
         set { defaults.set(newValue, forKey: Key.skipFirstKeyCorrection) }
     }
     var emojiSuggestionEnabled: Bool {
