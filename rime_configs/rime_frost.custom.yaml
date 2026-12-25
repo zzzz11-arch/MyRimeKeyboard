@@ -9,3 +9,26 @@ patch:
   translator/enable_sentence: true
   translator/enable_completion: true
   translator/initial_quality: 1.2
+    speller/algebra/+:
+    # 后鼻音 n 误触 b / m（如 yobg->yong, shemg->sheng）
+    - derive/([aeio])ng\$/$1bg/ - derive/([aeio])ng$/\$1mg/
+    # 后鼻音 g 误触 h / f / v（如 yonh->yong, yonf->yong）
+    - derive/([aeio])ng\$/$1nh/ - derive/([aeio])ng$/$1nf/ - derive/([aeio])ng$/\$1nv/
+    # 翘舌音 h 误触 g / j（如 zgong->zhong, sgui->shui）
+    - derive/^([zcs])h/\$1g/
+    - derive/^([zcs])h/\$1j/
+    # 复韵母元音邻键误触（ai/ao->au, ei->eu/eo, ao->ap, ou->op, ie->iw/ir, ue->uw/ur）
+    - derive/a[io]\$/au/
+    - derive/ei\$/eu/
+    - derive/ei\$/eo/
+    - derive/ao\$/ap/
+    - derive/ou\$/op/
+    - derive/ie\$/iw/
+    - derive/ie\$/ir/
+    - derive/ue\$/uw/
+    - derive/ue\$/ur/
+    # 高频键位倒置（ang/eng/ing/ong->agn/egn/ign/ogn, iang->aing, iong->oing, uan->aun）
+    - derive/([aeio])ng\$/$1gn/ - derive/iang$/aing/
+    - derive/iong\$/oing/
+    - derive/uan\$/aun/
+
