@@ -1,13 +1,14 @@
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
+
 @interface RimeSnapshot : NSObject
 @property (nonatomic, copy, nullable) NSString *commitText;
 @property (nonatomic, copy) NSString *preeditText;
+@property (nonatomic, copy) NSString *rawInput;
 @property (nonatomic, assign) NSInteger caretPosition;
 @property (nonatomic, copy) NSArray<NSString *> *candidates;
 @end
-
 
 @interface RimeBridge : NSObject
 
@@ -19,14 +20,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)clearComposition;
 - (BOOL)isComposing;
 - (nullable NSString *)preeditText;
+- (nullable NSString *)rawInput;
 - (NSInteger)caretPosition;
 - (nullable NSString *)consumeCommitText;
 - (NSArray<NSString *> *)candidates;
 - (NSArray<NSString *> *)fetchCandidates:(NSInteger)limit;
 - (BOOL)selectCandidateGlobal:(NSInteger)index;
 - (RimeSnapshot *)fetchSnapshot:(NSInteger)limit;
-
-
 
 @end
 
