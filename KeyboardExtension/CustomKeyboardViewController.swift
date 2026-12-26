@@ -181,7 +181,7 @@ final class GlyphRenderabilityFilter {
     }
 }
 
-// MARK: - 纯观测触控诊断日志（1000 条满额提醒 + 一键导出 + 清空重测，不记录中文内容）
+// MARK: - 纯观测触控诊断日志（1000 条满额角标提醒 + 一键导出 + 清空重测，不记录中文内容）
 final class TouchDiagnosticLogger {
     static let shared = TouchDiagnosticLogger()
     let maxEntries = 1000
@@ -1430,6 +1430,9 @@ private final class InertialScroller {
         onStep = step
         lastTimestamp = CACurrentMediaTime()
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        if #available(iOS 15.0, *) {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        }
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
@@ -2311,7 +2314,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     private let numpadTopBar = UIView()
     private let undoClearBannerButton = UIButton(type: .system)
     private let undoCommitBannerButton = UIButton(type: .system)
-    private let diagFullBannerButton = UIButton(type: .system)
+    private var settingsBadgeDot: UIView?
     private var diagExportButton: UIButton?
     private var diagClearButton: UIButton?
 
@@ -2746,18 +2749,6 @@ final class CustomKeyboardViewController: UIInputViewController {
         undoCommitBannerButton.addTarget(self, action: #selector(handleUndoCommitAction), for: .touchUpInside)
         topBar.addSubview(undoCommitBannerButton)
 
-        // 触控诊断日志满 1000 条提醒胶囊（空闲态显示，轻点直接复制导出）
-        diagFullBannerButton.setTitle("触控日志已满 1000 条 · 轻点导出", for: .normal)
-        diagFullBannerButton.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .medium)
-        diagFullBannerButton.setTitleColor(.systemOrange, for: .normal)
-        diagFullBannerButton.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1.0, alpha: 0.14) : UIColor(white: 1.0, alpha: 0.94) }
-        diagFullBannerButton.layer.cornerRadius = 11
-        diagFullBannerButton.layer.cornerCurve = .continuous
-        diagFullBannerButton.isHidden = true
-        diagFullBannerButton.translatesAutoresizingMaskIntoConstraints = false
-        diagFullBannerButton.addTarget(self, action: #selector(handleExportTouchLogFromBanner), for: .touchUpInside)
-        topBar.addSubview(diagFullBannerButton)
-
         // 九宫格数字键盘专属顶栏
         numpadTopBar.isHidden = true
         numpadTopBar.translatesAutoresizingMaskIntoConstraints = false
@@ -2829,10 +2820,6 @@ final class CustomKeyboardViewController: UIInputViewController {
             undoCommitBannerButton.heightAnchor.constraint(equalToConstant: 32),
             undoCommitBannerButton.widthAnchor.constraint(equalToConstant: 92),
 
-            diagFullBannerButton.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
-            diagFullBannerButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            diagFullBannerButton.heightAnchor.constraint(equalToConstant: 32),
-            diagFullBannerButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 210),
 
             numpadTopBar.topAnchor.constraint(equalTo: topBar.topAnchor),
             numpadTopBar.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
@@ -3347,6 +3334,22 @@ final class CustomKeyboardViewController: UIInputViewController {
             let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleOpenSettings(_:)))
             lp.minimumPressDuration = 0.45; lp.delaysTouchesBegan = false
             leftBtn.addGestureRecognizer(lp)
+
+            // 诊断日志满额角标（降级至 123 右上角小圆点，不再抢占顶栏）
+            let dot = UIView()
+            dot.backgroundColor = .systemOrange
+            dot.layer.cornerRadius = 3
+            dot.isUserInteractionEnabled = false
+            dot.isHidden = !TouchDiagnosticLogger.shared.shouldShowFullReminder
+            dot.translatesAutoresizingMaskIntoConstraints = false
+            leftBtn.addSubview(dot)
+            NSLayoutConstraint.activate([
+                dot.topAnchor.constraint(equalTo: leftBtn.topAnchor, constant: 5),
+                dot.trailingAnchor.constraint(equalTo: leftBtn.trailingAnchor, constant: -5),
+                dot.widthAnchor.constraint(equalToConstant: 6),
+                dot.heightAnchor.constraint(equalToConstant: 6)
+            ])
+            settingsBadgeDot = dot
         }
 
         let langBtn = makeFunctionButton(title: "中", symbolName: nil, action: #selector(handleToggleLanguage)); langBtn.accessibilityIdentifier = "lang"
@@ -3434,7 +3437,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         btn.addGestureRecognizer(swipeLeft)
 
         let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleBackspaceLongPress(_:)))
-        lp.minimumPressDuration = 0.30; lp.allowableMovement = .greatestFiniteMagnitude; lp.delaysTouchesBegan = false
+        lp.minimumPressDuration = 0.45; lp.allowableMovement = .greatestFiniteMagnitude; lp.delaysTouchesBegan = false
         btn.addGestureRecognizer(lp)
         return btn
     }
@@ -3549,13 +3552,17 @@ final class CustomKeyboardViewController: UIInputViewController {
             }
         case .changed:
             guard !backspaceSwipeHandled else { return }
+            let dx = loc.x - backspaceStartPoint.x
             let dy = loc.y - backspaceStartPoint.y
-            if dy <= -28 {
-                backspaceSwipeHandled = true; backspaceTimer?.invalidate(); backspaceTimer = nil
-                clearAllTextInInputBox()
-            } else if dy >= 28 {
-                backspaceSwipeHandled = true; backspaceTimer?.invalidate(); backspaceTimer = nil
-                restoreClearedText()
+            // 适度收紧退格上下滑清空/恢复阈值：需纵向位移 >= 44pt 且明显主导横向位移，减少快打误触发
+            if abs(dy) > abs(dx) * 1.5 {
+                if dy <= -44 {
+                    backspaceSwipeHandled = true; backspaceTimer?.invalidate(); backspaceTimer = nil
+                    clearAllTextInInputBox()
+                } else if dy >= 44 {
+                    backspaceSwipeHandled = true; backspaceTimer?.invalidate(); backspaceTimer = nil
+                    restoreClearedText()
+                }
             }
         case .ended, .cancelled, .failed:
             backspaceTimer?.invalidate(); backspaceTimer = nil; backspaceSwipeHandled = false; backspaceTickCount = 0
@@ -4509,6 +4516,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     private func refreshTopBarState() {
+        settingsBadgeDot?.isHidden = !TouchDiagnosticLogger.shared.shouldShowFullReminder
         if isCandidatesExpanded {
             topBar.isHidden = true
             return
@@ -4523,7 +4531,6 @@ final class CustomKeyboardViewController: UIInputViewController {
             clipboardEntryButton.isHidden = true
             undoClearBannerButton.isHidden = true
             undoCommitBannerButton.isHidden = true
-            diagFullBannerButton.isHidden = true
             candidateBarLeadingConstraint.constant = 0
             return
         }
@@ -4536,7 +4543,6 @@ final class CustomKeyboardViewController: UIInputViewController {
             clipboardEntryButton.isHidden = true
             undoClearBannerButton.isHidden = true
             undoCommitBannerButton.isHidden = true
-            diagFullBannerButton.isHidden = true
             candidateBarLeadingConstraint.constant = 0
             candidateBar.isHidden = false
             candidateBar.update(candidates: displayCandidates, showExpandArrow: true, highlightFirst: true)
@@ -4546,7 +4552,6 @@ final class CustomKeyboardViewController: UIInputViewController {
             pasteBigBangButton.isHidden = true
             clipboardEntryButton.isHidden = true
             undoCommitBannerButton.isHidden = true
-            diagFullBannerButton.isHidden = true
             candidateBarLeadingConstraint.constant = 0
         } else if !currentNextWordSuggestions.isEmpty && !isSecureField && !isEnglishMode {
             pasteBannerButton.isHidden = true
@@ -4554,7 +4559,6 @@ final class CustomKeyboardViewController: UIInputViewController {
             clipboardEntryButton.isHidden = true
             let showUndoPill = isCommitUndoActive()
             undoCommitBannerButton.isHidden = !showUndoPill
-            diagFullBannerButton.isHidden = true
             candidateBarLeadingConstraint.constant = showUndoPill ? 104 : 0
             candidateBar.isHidden = false
             candidateBar.update(candidates: currentNextWordSuggestions, showExpandArrow: false, highlightFirst: false)
@@ -4565,8 +4569,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             candidateBar.isHidden = true
             clipboardEntryButton.isHidden = isSecureField
             updatePasteBannerVisibility()
-            let showDiagFull = !showUndoPill && pasteBannerButton.isHidden && TouchDiagnosticLogger.shared.shouldShowFullReminder
-            diagFullBannerButton.isHidden = !showDiagFull
+            settingsBadgeDot?.isHidden = !TouchDiagnosticLogger.shared.shouldShowFullReminder
         }
     }
 
@@ -5009,24 +5012,10 @@ final class CustomKeyboardViewController: UIInputViewController {
     private func refreshDiagButtonTitle() {
         let c = TouchDiagnosticLogger.shared.count
         let maxC = TouchDiagnosticLogger.shared.maxEntries
+        let isFull = TouchDiagnosticLogger.shared.shouldShowFullReminder
         diagExportButton?.setTitle("导出触控日志(\(c)/\(maxC))", for: .normal)
-    }
-
-    @objc private func handleExportTouchLogFromBanner() {
-        triggerFeedback(.modifier)
-        let report = TouchDiagnosticLogger.shared.exportReportText()
-        TouchDiagnosticLogger.shared.dismissFullReminder()
-        if hasFullAccess {
-            UIPasteboard.general.string = report
-            settings.lastDismissedPasteboardChangeCount = UIPasteboard.general.changeCount
-            diagFullBannerButton.setTitle("已复制 1000 条日志 · 请在 123 清空重测", for: .normal)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                self?.diagFullBannerButton.setTitle("触控日志已满 1000 条 · 轻点导出", for: .normal)
-                self?.refreshTopBarState()
-            }
-        } else {
-            refreshTopBarState()
-        }
+        diagExportButton?.setTitleColor(isFull ? .systemOrange : .systemBlue, for: .normal)
+        settingsBadgeDot?.isHidden = !isFull
     }
 
     @objc private func handleExportTouchLog() {
