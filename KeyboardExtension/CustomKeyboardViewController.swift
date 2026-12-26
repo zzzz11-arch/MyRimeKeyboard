@@ -12,6 +12,8 @@ final class KeyboardSettings {
         static let adjacentCorrection = "com.custom.ime.adjacentCorrectionEnabled"
         static let skipFirstKeyCorrection = "com.custom.ime.skipFirstKeyCorrection"
         static let emojiSuggestion = "com.custom.ime.emojiSuggestionEnabled"
+        static let nextWordPrediction = "com.custom.ime.nextWordPredictionEnabled"
+        static let oneHandedMode = "com.custom.ime.oneHandedMode"
     }
 
     var fuzzyPinyinEnabled: Bool {
@@ -38,18 +40,30 @@ final class KeyboardSettings {
         get { defaults.object(forKey: Key.emojiSuggestion) as? Bool ?? true }
         set { defaults.set(newValue, forKey: Key.emojiSuggestion) }
     }
+
+    var nextWordPredictionEnabled: Bool {
+        get { defaults.object(forKey: Key.nextWordPrediction) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Key.nextWordPrediction) }
+    }
+
+    /// 0 = 关闭, 1 = 左手单手, 2 = 右手单手
+    var oneHandedMode: Int {
+        get { defaults.integer(forKey: Key.oneHandedMode) }
+        set { defaults.set(newValue, forKey: Key.oneHandedMode) }
+    }
 }
 
-// MARK: - 本地用户自造词记忆库（记住手动拆单字拼出的词，如 mojian -> 摩见）
+// MARK: - 兼容桌面端 Rime 的个人自造词存储（同时落盘标准 Rime .dict.yaml）
 final class UserPhraseStore {
     static let shared = UserPhraseStore()
     private let defaults = UserDefaults.standard
     private let storageKey = "com.custom.ime.userPhrases.v1"
-    private let maxEntries = 500
+    private let maxEntries = 1000
     private let lock = NSLock()
 
     private struct Entry: Codable {
         let word: String
+        var spacedPinyin: String?
         var count: Int
         var updatedAt: TimeInterval
     }
@@ -63,7 +77,15 @@ final class UserPhraseStore {
         }
     }
 
-    func record(pinyin raw: String, word: String) {
+    private var rimeDictFilePath: String {
+        let docDir = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true).first
+            ?? NSTemporaryDirectory()
+        let userDir = (docDir as NSString).appendingPathComponent("RimeUser")
+        try? FileManager.default.createDirectory(atPath: userDir, withIntermediateDirectories: true, attributes: nil)
+        return (userDir as NSString).appendingPathComponent("custom_user_phrases.dict.yaml")
+    }
+
+    func record(pinyin raw: String, spacedPinyin: String? = nil, word: String) {
         let key = raw
             .replacingOccurrences(of: " ", with: "")
             .replacingOccurrences(of: "'", with: "")
@@ -71,8 +93,12 @@ final class UserPhraseStore {
         let cleanedWord = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard key.count >= 2, cleanedWord.count >= 2, cleanedWord.count <= 12 else { return }
         guard key.allSatisfy({ $0 >= "a" && $0 <= "z" }) else { return }
-        // 仅记录含中文字符的词组
         guard cleanedWord.unicodeScalars.contains(where: { $0.value >= 0x4E00 && $0.value <= 0x9FFF }) else { return }
+
+        let cleanedSpaced = spacedPinyin?
+            .replacingOccurrences(of: "'", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
 
         lock.lock()
         var list = table[key] ?? []
@@ -80,14 +106,17 @@ final class UserPhraseStore {
         if let idx = list.firstIndex(where: { $0.word == cleanedWord }) {
             list[idx].count += 1
             list[idx].updatedAt = now
+            if let sp = cleanedSpaced, !sp.isEmpty {
+                list[idx].spacedPinyin = sp
+            }
         } else {
-            list.append(Entry(word: cleanedWord, count: 1, updatedAt: now))
+            list.append(Entry(word: cleanedWord, spacedPinyin: cleanedSpaced, count: 1, updatedAt: now))
         }
         list.sort {
             if $0.count != $1.count { return $0.count > $1.count }
             return $0.updatedAt > $1.updatedAt
         }
-        if list.count > 8 { list = Array(list.prefix(8)) }
+        if list.count > 10 { list = Array(list.prefix(10)) }
         table[key] = list
 
         if table.count > maxEntries {
@@ -103,9 +132,44 @@ final class UserPhraseStore {
         let snapshot = table
         lock.unlock()
 
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self = self, let data = try? JSONEncoder().encode(snapshot) else { return }
-            self.defaults.set(data, forKey: self.storageKey)
+        persistAsync(snapshot)
+    }
+
+    func remove(pinyin raw: String, word: String) {
+        let key = raw
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "'", with: "")
+            .lowercased()
+        lock.lock()
+        var changed = false
+        if var list = table[key] {
+            let before = list.count
+            list.removeAll { $0.word == word }
+            if list.count != before {
+                changed = true
+                if list.isEmpty {
+                    table.removeValue(forKey: key)
+                } else {
+                    table[key] = list
+                }
+            }
+        }
+        if !changed {
+            for k in Array(table.keys) {
+                guard var list = table[k] else { continue }
+                let before = list.count
+                list.removeAll { $0.word == word }
+                if list.count != before {
+                    changed = true
+                    if list.isEmpty { table.removeValue(forKey: k) } else { table[k] = list }
+                }
+            }
+        }
+        let snapshot = table
+        lock.unlock()
+
+        if changed {
+            persistAsync(snapshot)
         }
     }
 
@@ -119,6 +183,155 @@ final class UserPhraseStore {
         let result = (table[key] ?? []).map { $0.word }
         lock.unlock()
         return result
+    }
+
+    /// 导出标准 Rime `.dict.yaml` 文本（可直接导入电脑小狼毫 / 墨奇 / 元书）
+    func exportRimeDictText() -> String {
+        lock.lock()
+        let snapshot = table
+        lock.unlock()
+        return buildRimeDictYAML(from: snapshot)
+    }
+
+    /// 从剪贴板导入标准 Rime 词库文本（格式：词条<TAB>拼音<TAB>权重）
+    @discardableResult
+    func importRimeDictText(_ text: String) -> Int {
+        var imported = 0
+        lock.lock()
+        let now = Date().timeIntervalSince1970
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("---") || line.hasPrefix("...") || line.contains(":") {
+                continue
+            }
+            let cols = line.split(separator: "\t").map { String($0).trimmingCharacters(in: .whitespaces) }
+            guard cols.count >= 2 else { continue }
+            let word = cols[0]
+            let spaced = cols[1].lowercased()
+            let compactKey = spaced.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "'", with: "")
+            let weight = (cols.count >= 3 ? Int(cols[2]) : nil) ?? 1
+            guard word.count >= 2, compactKey.count >= 2, compactKey.allSatisfy({ $0 >= "a" && $0 <= "z" }) else { continue }
+
+            var list = table[compactKey] ?? []
+            if let idx = list.firstIndex(where: { $0.word == word }) {
+                list[idx].count = max(list[idx].count, weight)
+                list[idx].spacedPinyin = spaced
+                list[idx].updatedAt = now
+            } else {
+                list.append(Entry(word: word, spacedPinyin: spaced, count: max(1, weight), updatedAt: now))
+            }
+            list.sort { $0.count > $1.count }
+            table[compactKey] = list
+            imported += 1
+        }
+        let snapshot = table
+        lock.unlock()
+
+        if imported > 0 {
+            persistAsync(snapshot)
+        }
+        return imported
+    }
+
+    func flushToDisk() {
+        lock.lock()
+        let snapshot = table
+        lock.unlock()
+        persistSync(snapshot)
+    }
+
+    private func buildRimeDictYAML(from snapshot: [String: [Entry]]) -> String {
+        var lines: [String] = [
+            "# Rime user dictionary exported by MyRimeKeyboard",
+            "# Compatible with Weasel / Squirrel / Hamster / Fcitx5-Rime",
+            "---",
+            "name: custom_user_phrases",
+            "version: \"1.0\"",
+            "sort: by_weight",
+            "..."
+        ]
+        var allRows: [(word: String, code: String, weight: Int)] = []
+        for (key, entries) in snapshot {
+            for e in entries {
+                let code = (e.spacedPinyin?.isEmpty == false) ? e.spacedPinyin! : key
+                allRows.append((e.word, code, e.count))
+            }
+        }
+        allRows.sort {
+            if $0.weight != $1.weight { return $0.weight > $1.weight }
+            return $0.code < $1.code
+        }
+        for row in allRows {
+            lines.append("\(row.word)\t\(row.code)\t\(row.weight)")
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private func persistAsync(_ snapshot: [String: [Entry]]) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.persistSync(snapshot)
+        }
+    }
+
+    private func persistSync(_ snapshot: [String: [Entry]]) {
+        if let data = try? JSONEncoder().encode(snapshot) {
+            defaults.set(data, forKey: storageKey)
+        }
+        let yaml = buildRimeDictYAML(from: snapshot)
+        try? yaml.write(toFile: rimeDictFilePath, atomically: true, encoding: .utf8)
+    }
+}
+
+// MARK: - 轻量级离线高频联想词（选词上屏后即时预测下一词）
+final class NextWordPredictor {
+    static let shared = NextWordPredictor()
+
+    private let map: [String: [String]] = [
+        "谢谢": ["你", "啦", "大家", "老板", "哈", "呀"],
+        "好的": ["没问题", "收到", "谢谢", "呢", "呀"],
+        "收到": ["谢谢", "好的", "马上", "啦"],
+        "不好意思": ["打扰了", "久等了", "哈", "呀"],
+        "麻烦": ["你", "您", "帮", "看下", "发一下"],
+        "马上": ["到", "好", "发", "看", "来", "回"],
+        "已经": ["好了", "发了", "到了", "收到", "处理"],
+        "可以": ["的", "吗", "呀", "了", "先"],
+        "没有": ["问题", "啊", "关系", "收到", "呢"],
+        "没问题": ["的", "收到", "哈", "呀"],
+        "晚上": ["好", "见", "吃什么", "一起"],
+        "早上": ["好", "见", "起"],
+        "明天": ["见", "再说", "上午", "下午", "有空"],
+        "今天": ["下午", "晚上", "天气", "有空", "有点"],
+        "怎么": ["了", "样", "说", "办", "回事"],
+        "什么": ["时候", "意思", "情况", "地方", "东西"],
+        "为什么": ["会", "不", "要", "这样"],
+        "我": ["的", "也", "是", "们", "在", "去", "想", "先"],
+        "你": ["好", "的", "们", "看", "说", "在", "先"],
+        "他": ["们", "的", "说", "在", "是"],
+        "她": ["们", "的", "说", "在", "是"],
+        "我们": ["一起", "先", "这边", "明天", "可以"],
+        "你们": ["那边", "先", "什么时候", "可以"],
+        "还是": ["算了", "可以", "要", "不行", "有点"],
+        "但是": ["我", "现在", "有点", "还是", "没"],
+        "不过": ["我", "现在", "还是", "也", "可以"],
+        "所以": ["我", "还是", "先", "才", "就"],
+        "因为": ["我", "现在", "今天", "太", "有点"],
+        "如果": ["有", "没问题", "可以", "方便", "需要"],
+        "现在": ["就", "在", "有点", "方便", "可以"],
+        "确实": ["是", "有点", "不错", "挺好", "可以"],
+        "感觉": ["还行", "不错", "有点", "挺好", "不太"],
+        "哈哈": ["哈哈", "太搞笑了", "真的吗", "可以"]
+    ]
+
+    func predictions(after word: String) -> [String] {
+        if let direct = map[word] { return direct }
+        if word.count >= 2 {
+            let suffix2 = String(word.suffix(2))
+            if let hit = map[suffix2] { return hit }
+        }
+        if let last = word.last, let hit = map[String(last)] {
+            return hit
+        }
+        return []
     }
 }
 
@@ -412,7 +625,7 @@ private final class ClickableAudioView: UIView, UIInputViewAudioFeedback {
     var enableInputClicksWhenVisible: Bool { return true }
 }
 
-// MARK: - 动态按键区与邻键纠错引擎（含不可能拼音后缀修正，如 yiu -> you）
+// MARK: - 动态按键区与邻键纠错引擎（含不可能拼音后缀修正）
 final class PinyinTouchCorrector {
     private static let validNextLetters: [Character: Set<Character>] = [
         "b": ["a", "o", "i", "u", "e"],
@@ -442,7 +655,6 @@ final class PinyinTouchCorrector {
         "u": ["a", "o", "e", "i", "n", "b", "p", "m", "f", "d", "t", "l", "g", "k", "h", "j", "q", "x", "z", "c", "s", "r", "y", "w"]
     ]
 
-    /// 汉语拼音中绝对不可能合法切分（因 u/i/v 不能作声母）的邻键误触后缀 -> 目标替换后缀
     private static let impossibleSuffixRules: [(bad: String, good: String)] = [
         ("shiu", "shou"),
         ("chiu", "chou"),
@@ -479,10 +691,10 @@ final class PinyinTouchCorrector {
     ) -> HitResult? {
         guard !keyFrames.isEmpty else { return nil }
 
-        // 1. 触点落在按键核心区内（内缩 4pt）直接锁定本键，防止动态热区过度抢键漂移
+        // 触点落在按键核心区内（仅内缩 2pt）直接锁定本键，杜绝快打漂移与邻键误抢
         var directKey: String? = nil
         for (letter, frame) in keyFrames {
-            if frame.insetBy(dx: 4, dy: 4).contains(point) {
+            if frame.insetBy(dx: 2, dy: 2).contains(point) {
                 directKey = letter.lowercased()
                 break
             }
@@ -502,7 +714,6 @@ final class PinyinTouchCorrector {
             let dy = point.y - frame.midY
             let rawDist = hypot(dx, dy)
             var score = rawDist
-            // 仅在非核心区（缝隙或边缘）启用柔和的 10% 合法拼音吸附
             if directKey == nil, dynamicHitboxEnabled, let ch = lower.first, preferredNext.contains(ch) {
                 score *= 0.90
             }
@@ -518,12 +729,10 @@ final class PinyinTouchCorrector {
         return HitResult(primary: primaryKey, fallback: fallbackItem?.key)
     }
 
-    /// 检查当前原始拼音串末尾是否命中绝对非法的邻键误触（如 yiu -> you）
     static func matchImpossibleSuffix(rawInput: String, skipFirstKey: Bool) -> (deleteCount: Int, replacement: String)? {
         let lower = rawInput.lowercased()
         for rule in impossibleSuffixRules {
             if lower.hasSuffix(rule.bad) {
-                // 若开启“首键不参与纠错”且错误发生在输入串首字符，则跳过
                 if skipFirstKey && lower.count == rule.bad.count && rule.bad.first != rule.good.first {
                     continue
                 }
@@ -534,9 +743,49 @@ final class PinyinTouchCorrector {
     }
 }
 
-// MARK: - 顶部候选栏（按钮复用池零销毁重建 + 展开箭头热区）
+// MARK: - 物理惯性滚动与边缘阻尼回弹控制器（零 UIScrollView 模糊）
+private final class InertialScroller {
+    private var displayLink: CADisplayLink?
+    private var velocity: CGFloat = 0
+    private var lastTimestamp: CFTimeInterval = 0
+    private var onStep: ((CGFloat) -> Bool)?
+
+    func stop() {
+        displayLink?.invalidate()
+        displayLink = nil
+        velocity = 0
+    }
+
+    /// 开始惯性滑行与回弹。onStep 返回 true 表示继续动画，返回 false 表示结束。
+    func start(initialVelocity: CGFloat, step: @escaping (CGFloat) -> Bool) {
+        stop()
+        velocity = initialVelocity
+        onStep = step
+        lastTimestamp = CACurrentMediaTime()
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        let now = link.timestamp
+        let dt = CGFloat(min(0.033, max(0.004, now - lastTimestamp)))
+        lastTimestamp = now
+        let shouldContinue = onStep?(dt) ?? false
+        if !shouldContinue {
+            stop()
+        }
+    }
+
+    deinit {
+        stop()
+    }
+}
+
+// MARK: - 顶部候选栏（按钮复用池 + 物理惯性滑行/回弹 + 长按删词）
 private final class CandidateBarView: UIView {
     var onSelectCandidate: ((Int) -> Void)?
+    var onLongPressCandidate: ((Int) -> Void)?
     var onToggleExpand: (() -> Void)?
 
     private let clipContainer = UIView()
@@ -548,6 +797,10 @@ private final class CandidateBarView: UIView {
     private var visibleCount: Int = 0
     private var offsetX: CGFloat = 0
     private var contentWidth: CGFloat = 0
+    private var velocityX: CGFloat = 0
+    private let scroller = InertialScroller()
+    private var highlightFirstPill = true
+
     private let candidateFont = UIFont.systemFont(ofSize: 20, weight: .regular)
     private let arrowHitWidth: CGFloat = 48
 
@@ -577,6 +830,11 @@ private final class CandidateBarView: UIView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil { scroller.stop() }
+    }
+
     private func ensurePoolSize(_ target: Int) {
         while buttonPool.count < target {
             let idx = buttonPool.count
@@ -588,22 +846,32 @@ private final class CandidateBarView: UIView {
             btn.isHidden = true
             btn.addTarget(self, action: #selector(handleTap(_:)), for: .touchUpInside)
 
-            if idx == 0 {
-                btn.backgroundColor = UIColor { trait in
-                    trait.userInterfaceStyle == .dark
-                        ? UIColor(white: 1.0, alpha: 0.18)
-                        : UIColor(white: 1.0, alpha: 0.96)
-                }
-                btn.layer.cornerRadius = 11
-                btn.layer.cornerCurve = .continuous
-                btn.layer.shadowColor = UIColor.black.cgColor
-                btn.layer.shadowOpacity = 0.06
-                btn.layer.shadowOffset = CGSize(width: 0, height: 0.5)
-                btn.layer.shadowRadius = 1.2
-            }
+            let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+            lp.minimumPressDuration = 0.45
+            btn.addGestureRecognizer(lp)
 
             contentView.addSubview(btn)
             buttonPool.append(btn)
+        }
+    }
+
+    private func applyFirstButtonStyle() {
+        guard let first = buttonPool.first else { return }
+        if highlightFirstPill {
+            first.backgroundColor = UIColor { trait in
+                trait.userInterfaceStyle == .dark
+                    ? UIColor(white: 1.0, alpha: 0.18)
+                    : UIColor(white: 1.0, alpha: 0.96)
+            }
+            first.layer.cornerRadius = 11
+            first.layer.cornerCurve = .continuous
+            first.layer.shadowColor = UIColor.black.cgColor
+            first.layer.shadowOpacity = 0.06
+            first.layer.shadowOffset = CGSize(width: 0, height: 0.5)
+            first.layer.shadowRadius = 1.2
+        } else {
+            first.backgroundColor = .clear
+            first.layer.shadowOpacity = 0
         }
     }
 
@@ -613,14 +881,17 @@ private final class CandidateBarView: UIView {
         expandButton.setImage(UIImage(systemName: name, withConfiguration: cfg), for: .normal)
     }
 
-    func update(candidates: [String]) {
+    func update(candidates: [String], showExpandArrow: Bool = true, highlightFirst: Bool = true) {
+        scroller.stop()
         if candidates.count > buttonPool.count {
             ensurePoolSize(candidates.count)
         }
         visibleCount = candidates.count
+        highlightFirstPill = highlightFirst
         offsetX = 0
+        applyFirstButtonStyle()
 
-        let hasItems = visibleCount > 0
+        let hasItems = visibleCount > 0 && showExpandArrow
         expandButton.isHidden = !hasItems
         dividerView.isHidden = !hasItems
 
@@ -646,7 +917,8 @@ private final class CandidateBarView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         let h = bounds.height
-        clipContainer.frame = CGRect(x: 0, y: 0, width: max(0, bounds.width - arrowHitWidth), height: h)
+        let rightReserved: CGFloat = expandButton.isHidden ? 0 : arrowHitWidth
+        clipContainer.frame = CGRect(x: 0, y: 0, width: max(0, bounds.width - rightReserved), height: h)
         dividerView.frame = CGRect(x: bounds.width - arrowHitWidth, y: 12, width: 0.5, height: max(0, h - 24))
         expandButton.frame = CGRect(x: bounds.width - arrowHitWidth, y: 0, width: arrowHitWidth, height: h)
 
@@ -655,8 +927,9 @@ private final class CandidateBarView: UIView {
             let btn = buttonPool[idx]
             let title = btn.title(for: .normal) ?? ""
             let textW = ceil((title as NSString).size(withAttributes: [.font: candidateFont]).width)
-            let btnH: CGFloat = idx == 0 ? min(h - 8, 40) : min(h - 8, 38)
-            let btnW: CGFloat = idx == 0 ? max(40, textW + 16) : (textW + 15)
+            let isPill = (idx == 0 && highlightFirstPill)
+            let btnH: CGFloat = isPill ? min(h - 8, 40) : min(h - 8, 38)
+            let btnW: CGFloat = isPill ? max(40, textW + 16) : (textW + 16)
             btn.frame = CGRect(x: x, y: (h - btnH) * 0.5, width: btnW, height: btnH)
             x += btnW + 2
         }
@@ -667,19 +940,74 @@ private final class CandidateBarView: UIView {
     }
 
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
-        guard contentWidth > clipContainer.bounds.width else { return }
-        let dx = gesture.translation(in: clipContainer).x
-        gesture.setTranslation(.zero, in: clipContainer)
-        let minOffset = clipContainer.bounds.width - contentWidth
-        offsetX = max(minOffset, min(0, offsetX + dx))
-        contentView.frame.origin.x = offsetX
+        let minOffset = min(0, clipContainer.bounds.width - contentWidth)
+        switch gesture.state {
+        case .began:
+            scroller.stop()
+        case .changed:
+            let dx = gesture.translation(in: clipContainer).x
+            gesture.setTranslation(.zero, in: clipContainer)
+            // 越界施加阻尼橡皮筋阻力
+            if (offsetX > 0 && dx > 0) || (offsetX < minOffset && dx < 0) {
+                offsetX += dx * 0.35
+            } else {
+                offsetX += dx
+            }
+            contentView.frame.origin.x = offsetX
+        case .ended, .cancelled:
+            velocityX = gesture.velocity(in: clipContainer).x
+            scroller.start(initialVelocity: velocityX) { [weak self] dt in
+                guard let self = self else { return false }
+                let minOff = min(0, self.clipContainer.bounds.width - self.contentWidth)
+                if self.offsetX > 0 {
+                    self.velocityX = 0
+                    self.offsetX *= pow(0.0015, dt)
+                    if abs(self.offsetX) < 0.5 {
+                        self.offsetX = 0
+                        self.contentView.frame.origin.x = 0
+                        return false
+                    }
+                    self.contentView.frame.origin.x = self.offsetX
+                    return true
+                } else if self.offsetX < minOff {
+                    self.velocityX = 0
+                    let delta = minOff - self.offsetX
+                    self.offsetX = minOff - delta * pow(0.0015, dt)
+                    if abs(minOff - self.offsetX) < 0.5 {
+                        self.offsetX = minOff
+                        self.contentView.frame.origin.x = minOff
+                        return false
+                    }
+                    self.contentView.frame.origin.x = self.offsetX
+                    return true
+                } else {
+                    self.offsetX += self.velocityX * dt
+                    self.velocityX *= pow(0.035, dt)
+                    if self.offsetX > 0 {
+                        self.offsetX = min(28, self.offsetX * 0.4)
+                        self.velocityX = 0
+                    } else if self.offsetX < minOff {
+                        self.offsetX = max(minOff - 28, minOff + (self.offsetX - minOff) * 0.4)
+                        self.velocityX = 0
+                    }
+                    self.contentView.frame.origin.x = self.offsetX
+                    return abs(self.velocityX) > 15 || self.offsetX > 0 || self.offsetX < minOff
+                }
+            }
+        default:
+            break
+        }
     }
 
     @objc private func handleTap(_ sender: UIButton) { onSelectCandidate?(sender.tag) }
+    @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, let btn = gesture.view as? UIButton else { return }
+        onLongPressCandidate?(btn.tag)
+    }
     @objc private func handleExpandTap() { onToggleExpand?() }
 }
 
-// MARK: - 20 条本地剪贴板面板（纯 UIView 纵向滚动，规避 UIScrollView 模糊）
+// MARK: - 20 条本地剪贴板面板（纯 UIView 纵向滚动）
 private final class ClipboardOverlayView: UIView {
     var onSelectText: ((String) -> Void)?
     var onClose: (() -> Void)?
@@ -848,9 +1176,10 @@ private final class ClipboardOverlayView: UIView {
     @objc private func handleClose() { onClose?() }
 }
 
-// MARK: - 展开态候选词网格面板（全顶覆写 + 5 列铺满至最右 + 右侧收起/全部/单字 + 底部首笔五画）
+// MARK: - 展开态候选词网格面板（5 列铺满 + 物理惯性滑行/回弹 + 长按删词）
 private final class ExpandedCandidateView: UIView {
     var onSelectCandidate: ((Int) -> Void)?
+    var onLongPressCandidate: ((Int) -> Void)?
     var onCollapse: (() -> Void)?
     var onBackspace: (() -> Void)?
 
@@ -864,6 +1193,8 @@ private final class ExpandedCandidateView: UIView {
     private var rowSeparators: [UIView] = []
     private var offsetY: CGFloat = 0
     private var contentHeight: CGFloat = 0
+    private var velocityY: CGFloat = 0
+    private let scroller = InertialScroller()
 
     private let rightTabBar = UIView()
     private let rightDivider = UIView()
@@ -884,6 +1215,11 @@ private final class ExpandedCandidateView: UIView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil { scroller.stop() }
+    }
 
     private func setupSubViews() {
         gridClipView.clipsToBounds = true
@@ -956,6 +1292,7 @@ private final class ExpandedCandidateView: UIView {
     }
 
     func update(candidates: [String], resetFilter: Bool = false) {
+        scroller.stop()
         allItems = candidates.enumerated().map { ($0.offset, $0.element) }
         if resetFilter {
             singleCharOnly = false
@@ -1003,6 +1340,10 @@ private final class ExpandedCandidateView: UIView {
             btn.contentHorizontalAlignment = .center
             btn.tag = item.index
             btn.addTarget(self, action: #selector(tapGridCandidate(_:)), for: .touchUpInside)
+
+            let lp = UILongPressGestureRecognizer(target: self, action: #selector(longPressGridCandidate(_:)))
+            lp.minimumPressDuration = 0.45
+            btn.addGestureRecognizer(lp)
 
             if isAllMode && pos == 0 {
                 btn.backgroundColor = firstPillBg
@@ -1057,7 +1398,6 @@ private final class ExpandedCandidateView: UIView {
         bottomBar.frame = CGRect(x: 0, y: h - bottomH, width: w, height: bottomH)
         bottomTopDivider.frame = CGRect(x: 0, y: 0, width: w, height: 0.5)
 
-        // 右上角收起箭头与首行平齐，下方排列全部/单字
         collapseButton.frame = CGRect(x: 0, y: 0, width: rightW, height: 48)
         let tabW: CGFloat = 44
         let tabH: CGFloat = 30
@@ -1077,7 +1417,6 @@ private final class ExpandedCandidateView: UIView {
             btn.frame = CGRect(x: strokeAreaX + CGFloat(i) * eachW + 2, y: 5, width: max(20, eachW - 4), height: bottomH - 10)
         }
 
-        // 5 列满宽对齐排布（参考图 5 与图 6：铺满至最右且带行分割线）
         rowSeparators.forEach { $0.removeFromSuperview() }
         rowSeparators.removeAll()
 
@@ -1085,7 +1424,6 @@ private final class ExpandedCandidateView: UIView {
         let rowH: CGFloat = 45
         let maxCols = 5
 
-        // 分行计算
         var rows: [[(btn: UIButton, span: Int)]] = []
         var currentRow: [(btn: UIButton, span: Int)] = []
         var currentSpan = 0
@@ -1109,7 +1447,6 @@ private final class ExpandedCandidateView: UIView {
             let y = CGFloat(rowIndex) * rowH
             let totalSpan = row.reduce(0) { $0 + $1.span }
             let isLastRow = (rowIndex == rows.count - 1)
-            // 非末行（或满列行）按比例铺满 100% 宽度，彻底消灭右侧空档
             let denom = CGFloat((!isLastRow || totalSpan >= maxCols) ? max(1, totalSpan) : maxCols)
 
             var x: CGFloat = 0
@@ -1139,12 +1476,62 @@ private final class ExpandedCandidateView: UIView {
     }
 
     @objc private func handleVerticalPan(_ gesture: UIPanGestureRecognizer) {
-        guard contentHeight > gridClipView.bounds.height else { return }
-        let dy = gesture.translation(in: gridClipView).y
-        gesture.setTranslation(.zero, in: gridClipView)
-        let minOffsetY = gridClipView.bounds.height - contentHeight
-        offsetY = max(minOffsetY, min(0, offsetY + dy))
-        gridContentView.frame.origin.y = offsetY
+        let minOffsetY = min(0, gridClipView.bounds.height - contentHeight)
+        switch gesture.state {
+        case .began:
+            scroller.stop()
+        case .changed:
+            let dy = gesture.translation(in: gridClipView).y
+            gesture.setTranslation(.zero, in: gridClipView)
+            if (offsetY > 0 && dy > 0) || (offsetY < minOffsetY && dy < 0) {
+                offsetY += dy * 0.35
+            } else {
+                offsetY += dy
+            }
+            gridContentView.frame.origin.y = offsetY
+        case .ended, .cancelled:
+            velocityY = gesture.velocity(in: gridClipView).y
+            scroller.start(initialVelocity: velocityY) { [weak self] dt in
+                guard let self = self else { return false }
+                let minOff = min(0, self.gridClipView.bounds.height - self.contentHeight)
+                if self.offsetY > 0 {
+                    self.velocityY = 0
+                    self.offsetY *= pow(0.0015, dt)
+                    if abs(self.offsetY) < 0.5 {
+                        self.offsetY = 0
+                        self.gridContentView.frame.origin.y = 0
+                        return false
+                    }
+                    self.gridContentView.frame.origin.y = self.offsetY
+                    return true
+                } else if self.offsetY < minOff {
+                    self.velocityY = 0
+                    let delta = minOff - self.offsetY
+                    self.offsetY = minOff - delta * pow(0.0015, dt)
+                    if abs(minOff - self.offsetY) < 0.5 {
+                        self.offsetY = minOff
+                        self.gridContentView.frame.origin.y = minOff
+                        return false
+                    }
+                    self.gridContentView.frame.origin.y = self.offsetY
+                    return true
+                } else {
+                    self.offsetY += self.velocityY * dt
+                    self.velocityY *= pow(0.035, dt)
+                    if self.offsetY > 0 {
+                        self.offsetY = min(28, self.offsetY * 0.4)
+                        self.velocityY = 0
+                    } else if self.offsetY < minOff {
+                        self.offsetY = max(minOff - 28, minOff + (self.offsetY - minOff) * 0.4)
+                        self.velocityY = 0
+                    }
+                    self.gridContentView.frame.origin.y = self.offsetY
+                    return abs(self.velocityY) > 15 || self.offsetY > 0 || self.offsetY < minOff
+                }
+            }
+        default:
+            break
+        }
     }
 
     @objc private func tapAllTab() {
@@ -1173,6 +1560,10 @@ private final class ExpandedCandidateView: UIView {
     }
 
     @objc private func tapGridCandidate(_ sender: UIButton) { onSelectCandidate?(sender.tag) }
+    @objc private func longPressGridCandidate(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, let btn = gesture.view as? UIButton else { return }
+        onLongPressCandidate?(btn.tag)
+    }
     @objc private func tapCollapse() { onCollapse?() }
     @objc private func tapBackspace() { onBackspace?() }
 }
@@ -1249,6 +1640,9 @@ final class CustomKeyboardViewController: UIInputViewController {
     private let audioClickView = ClickableAudioView()
 
     private var mode: KeyboardMode = .pinyin
+    private var isEnglishMode = false
+    private var isSecureField = false
+    private var lastAppliedTraitsKey: String = ""
     private var shiftState: ShiftState = .off
     private var lastShiftTapTime: TimeInterval = 0
     private var isCandidatesExpanded = false
@@ -1259,10 +1653,12 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var currentUserPhraseMatches: [String] = []
     private var currentRimeCandidates: [String] = []
     private var currentEmojiMatches: [String] = []
+    private var currentNextWordSuggestions: [String] = []
     private var displayCandidates: [String] = []
 
     // 用户自造词跟踪（跨步拆选 + 连续单字拼接）
     private var activeCompositionRaw: String = ""
+    private var activeCompositionSpaced: String = ""
     private var activeSelectionSteps: Int = 0
     private var lastSingleCommitPinyin: String = ""
     private var lastSingleCommitWord: String = ""
@@ -1275,8 +1671,9 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var lastProcessedPasteboardChangeCount: Int = -1
     private var pendingPasteBannerText: String?
 
-    // 删除键长按连删 + 上滑清空 / 下滑恢复
+    // 删除键长按分段加速连删 + 上滑清空 / 下滑恢复
     private var backspaceTimer: Timer?
+    private var backspaceTickCount: Int = 0
     private var backspaceStartPoint: CGPoint = .zero
     private var backspaceSwipeHandled = false
     private var backspaceSnapshotBefore: String = ""
@@ -1289,30 +1686,37 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var trackpadAccX: CGFloat = 0
     private var trackpadAccY: CGFloat = 0
 
-    // 多点触控与按键坐标缓存（彻底消除快打吞键与重复坐标转换）
-    private struct TrackedTouch {
-        var cap: KeyCapView
-        var hit: PinyinTouchCorrector.HitResult
-        var committed: Bool
-    }
-    private var activeTouches: [ObjectIdentifier: TrackedTouch] = [:]
+    // 触控视觉追踪（按下即刻提交，彻底杜绝丢键）
+    private var highlightedTouches: [ObjectIdentifier: KeyCapView] = [:]
     private var cachedLetterFrames: [String: CGRect] = [:]
     private var cachedLetterUnionRect: CGRect = .null
 
+    // 移除了英文句点 "."，输小数/版本号不再自动跳回拼音
     private let numberPanelAutoReturnSymbols: Set<String> = [
-        "。", "，", "、", "？", "！", "；", "）", "”", "."
+        "。", "，", "、", "？", "！", "；", "）", "”"
     ]
 
-    // MARK: UI 容器
+    // MARK: UI 容器与约束
+    private var keyboardHeightConstraint: NSLayoutConstraint!
+    private var containerLeadingConstraint: NSLayoutConstraint!
+    private var containerTrailingConstraint: NSLayoutConstraint!
+
     private let topBar = UIView()
     private let candidateBar = CandidateBarView()
     private let expandedCandidateView = ExpandedCandidateView()
     private let clipboardOverlay = ClipboardOverlayView()
 
+    // 长按删词确认条
+    private let deleteConfirmBar = UIView()
+    private let deleteConfirmLabel = UILabel()
+    private var pendingDeleteWord: String?
+
     private let pasteBannerButton = UIButton(type: .system)
     private let pastePreviewLabel = UILabel()
     private let pasteSubLabel = UILabel()
     private let clipboardEntryButton = UIButton(type: .system)
+
+    private let oneHandRestoreButton = UIButton(type: .system)
 
     private let keyboardContainer = UIView()
     private let pinyinPanel = UIView()
@@ -1322,6 +1726,8 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var letterKeyViews: [String: KeyCapView] = [:]
     private var shiftKeyButton: UIButton!
     private var returnKeyButtons: [UIButton] = []
+    private var langToggleButtons: [UIButton] = []
+    private var spaceBadgeLabels: [UILabel] = []
 
     private var row1Caps: [KeyCapView] = []
     private var row2Caps: [KeyCapView] = []
@@ -1332,6 +1738,8 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var pinyinBackspaceBtn: UIButton!
 
     private let settingsOverlay = UIView()
+    private let settingsStatusLabel = UILabel()
+    private var oneHandSegment: UISegmentedControl?
 
     // MARK: - 生命周期
     override func viewDidLoad() {
@@ -1339,7 +1747,6 @@ final class CustomKeyboardViewController: UIInputViewController {
         audioClickView.frame = .zero
         view.addSubview(audioClickView)
 
-        // 全链路开启多点触控，确保双手高速交替连打零丢键
         view.isMultipleTouchEnabled = true
         keyboardContainer.isMultipleTouchEnabled = true
         pinyinPanel.isMultipleTouchEnabled = true
@@ -1353,10 +1760,13 @@ final class CustomKeyboardViewController: UIInputViewController {
         loadSystemCustomPhrases()
         setupTopBar()
         setupKeyboardPanels()
+        setupOneHandRestoreButton()
         setupExpandedOverlay()
         setupClipboardOverlay()
         setupSettingsOverlay()
+        setupDeleteConfirmBar()
         refreshReturnKeyAppearance()
+        refreshLanguageUI()
         refreshShiftAppearance()
         refreshTopBarState()
     }
@@ -1364,17 +1774,29 @@ final class CustomKeyboardViewController: UIInputViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         impactFeedback.prepare()
+        adaptToInputTraitsIfNeeded(force: false)
         checkPasteboardOnAppear()
         refreshReturnKeyAppearance()
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        // 退后台主动触发 Rime 与本地自造词安全落盘，防止进程回收丢词频
+        UserPhraseStore.shared.flushToDisk()
+        rimeQueue.async { [weak self] in
+            self?.rimeBridge.syncUserData()
+        }
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        updateAdaptiveLayoutMetrics()
         layoutPinyinRowsEqually()
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        adaptToInputTraitsIfNeeded(force: false)
         refreshReturnKeyAppearance()
     }
 
@@ -1394,6 +1816,36 @@ final class CustomKeyboardViewController: UIInputViewController {
         return latest
     }
 
+    // MARK: - 系统输入框场景自动感知（密码 / 数字 / 网址邮箱）
+    private func adaptToInputTraitsIfNeeded(force: Bool) {
+        let secure = textDocumentProxy.isSecureTextEntry ?? false
+        let kbType = textDocumentProxy.keyboardType ?? .default
+        let key = "\(secure)_\(kbType.rawValue)"
+        guard force || key != lastAppliedTraitsKey else { return }
+        lastAppliedTraitsKey = key
+
+        isSecureField = secure
+        if secure {
+            clearComposingUI()
+            currentNextWordSuggestions = []
+            pendingPasteBannerText = nil
+            setEnglishMode(true, commitComposing: false)
+            switchMode(to: .pinyin)
+            return
+        }
+
+        switch kbType {
+        case .numberPad, .decimalPad, .phonePad, .numbersAndPunctuation:
+            switchMode(to: .numbers)
+        case .URL, .emailAddress, .asciiCapable, .twitter, .webSearch:
+            setEnglishMode(true, commitComposing: false)
+            switchMode(to: .pinyin)
+        default:
+            setEnglishMode(false, commitComposing: false)
+            switchMode(to: .pinyin)
+        }
+    }
+
     // MARK: - 同步 iOS 系统「自定义短语」
     private func loadSystemCustomPhrases() {
         requestSupplementaryLexicon { [weak self] lexicon in
@@ -1410,11 +1862,71 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
     }
 
-    // MARK: - 高度与底色
+    // MARK: - 高度、横屏自适应与单手模式布局
     private func setupKeyboardHeight() {
-        let heightConstraint = view.heightAnchor.constraint(equalToConstant: 274)
-        heightConstraint.priority = .required - 1
-        heightConstraint.isActive = true
+        keyboardHeightConstraint = view.heightAnchor.constraint(equalToConstant: 274)
+        keyboardHeightConstraint.priority = .required - 1
+        keyboardHeightConstraint.isActive = true
+    }
+
+    private func updateAdaptiveLayoutMetrics() {
+        let w = view.bounds.width
+        guard w > 0 else { return }
+
+        let isLandscape = w > 500
+        let targetHeight: CGFloat = isLandscape ? 204 : 274
+        if abs(keyboardHeightConstraint.constant - targetHeight) > 0.5 {
+            keyboardHeightConstraint.constant = targetHeight
+        }
+
+        let oneHand = isLandscape ? 0 : settings.oneHandedMode
+        let margin = floor(w * 0.17)
+        let targetLeading: CGFloat
+        let targetTrailing: CGFloat
+        switch oneHand {
+        case 1: // 左手单手
+            targetLeading = 4
+            targetTrailing = -margin
+        case 2: // 右手单手
+            targetLeading = margin
+            targetTrailing = -4
+        default:
+            targetLeading = 4
+            targetTrailing = -4
+        }
+
+        if abs(containerLeadingConstraint.constant - targetLeading) > 0.5 ||
+           abs(containerTrailingConstraint.constant - targetTrailing) > 0.5 {
+            containerLeadingConstraint.constant = targetLeading
+            containerTrailingConstraint.constant = targetTrailing
+        }
+
+        oneHandRestoreButton.isHidden = (oneHand == 0) || isCandidatesExpanded || !settingsOverlay.isHidden || !clipboardOverlay.isHidden
+        if oneHand == 1 {
+            oneHandRestoreButton.frame = CGRect(x: w - margin + 4, y: topBar.frame.maxY + 46, width: max(36, margin - 8), height: 48)
+        } else if oneHand == 2 {
+            oneHandRestoreButton.frame = CGRect(x: 4, y: topBar.frame.maxY + 46, width: max(36, margin - 8), height: 48)
+        }
+    }
+
+    private func setupOneHandRestoreButton() {
+        let cfg = UIImage.SymbolConfiguration(pointSize: 18, weight: .medium)
+        oneHandRestoreButton.setImage(UIImage(systemName: "arrow.left.and.right", withConfiguration: cfg), for: .normal)
+        oneHandRestoreButton.tintColor = .secondaryLabel
+        oneHandRestoreButton.backgroundColor = functionKeyBackgroundColor()
+        oneHandRestoreButton.layer.cornerRadius = 10
+        oneHandRestoreButton.layer.cornerCurve = .continuous
+        oneHandRestoreButton.isHidden = true
+        oneHandRestoreButton.addTarget(self, action: #selector(handleExitOneHandMode), for: .touchUpInside)
+        view.addSubview(oneHandRestoreButton)
+    }
+
+    @objc private func handleExitOneHandMode() {
+        triggerFeedback()
+        settings.oneHandedMode = 0
+        oneHandSegment?.selectedSegmentIndex = 0
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
     }
 
     private func setupBaseAppearance() {
@@ -1447,6 +1959,9 @@ final class CustomKeyboardViewController: UIInputViewController {
         candidateBar.translatesAutoresizingMaskIntoConstraints = false
         candidateBar.onSelectCandidate = { [weak self] idx in
             self?.selectCandidate(at: idx)
+        }
+        candidateBar.onLongPressCandidate = { [weak self] idx in
+            self?.handleLongPressCandidate(at: idx)
         }
         candidateBar.onToggleExpand = { [weak self] in
             self?.toggleExpandedCandidates()
@@ -1515,12 +2030,93 @@ final class CustomKeyboardViewController: UIInputViewController {
         ])
     }
 
-    // MARK: - 展开态候选词网格覆盖层（从键盘最顶部铺开，隐藏顶部横滑栏）
+    // MARK: - 长按删除自造词确认条
+    private func setupDeleteConfirmBar() {
+        deleteConfirmBar.backgroundColor = UIColor { trait in
+            trait.userInterfaceStyle == .dark ? UIColor(white: 0.16, alpha: 0.98) : UIColor(white: 0.97, alpha: 0.98)
+        }
+        deleteConfirmBar.isHidden = true
+        deleteConfirmBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(deleteConfirmBar)
+
+        deleteConfirmLabel.font = .systemFont(ofSize: 15, weight: .medium)
+        deleteConfirmLabel.textColor = .label
+        deleteConfirmLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let cancelBtn = UIButton(type: .system)
+        cancelBtn.setTitle("取消", for: .normal)
+        cancelBtn.titleLabel?.font = .systemFont(ofSize: 15)
+        cancelBtn.addTarget(self, action: #selector(handleCancelDeletePhrase), for: .touchUpInside)
+        cancelBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        let confirmBtn = UIButton(type: .system)
+        confirmBtn.setTitle("删除词条", for: .normal)
+        confirmBtn.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        confirmBtn.setTitleColor(.systemRed, for: .normal)
+        confirmBtn.addTarget(self, action: #selector(handleConfirmDeletePhrase), for: .touchUpInside)
+        confirmBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        deleteConfirmBar.addSubview(deleteConfirmLabel)
+        deleteConfirmBar.addSubview(cancelBtn)
+        deleteConfirmBar.addSubview(confirmBtn)
+
+        NSLayoutConstraint.activate([
+            deleteConfirmBar.topAnchor.constraint(equalTo: view.topAnchor),
+            deleteConfirmBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            deleteConfirmBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            deleteConfirmBar.heightAnchor.constraint(equalToConstant: 50),
+
+            deleteConfirmLabel.leadingAnchor.constraint(equalTo: deleteConfirmBar.leadingAnchor, constant: 16),
+            deleteConfirmLabel.centerYAnchor.constraint(equalTo: deleteConfirmBar.centerYAnchor),
+
+            confirmBtn.trailingAnchor.constraint(equalTo: deleteConfirmBar.trailingAnchor, constant: -14),
+            confirmBtn.centerYAnchor.constraint(equalTo: deleteConfirmBar.centerYAnchor),
+
+            cancelBtn.trailingAnchor.constraint(equalTo: confirmBtn.leadingAnchor, constant: -16),
+            cancelBtn.centerYAnchor.constraint(equalTo: deleteConfirmBar.centerYAnchor)
+        ])
+    }
+
+    private func handleLongPressCandidate(at index: Int) {
+        guard !currentPreedit.isEmpty, index >= 0 && index < displayCandidates.count else { return }
+        let word = displayCandidates[index]
+        guard currentUserPhraseMatches.contains(word) else { return }
+
+        mediumFeedback.impactOccurred()
+        pendingDeleteWord = word
+        deleteConfirmLabel.text = "删除自造词「\(word)」？"
+        deleteConfirmBar.isHidden = false
+        view.bringSubviewToFront(deleteConfirmBar)
+    }
+
+    @objc private func handleCancelDeletePhrase() {
+        pendingDeleteWord = nil
+        deleteConfirmBar.isHidden = true
+    }
+
+    @objc private func handleConfirmDeletePhrase() {
+        if let word = pendingDeleteWord {
+            let rawKey = activeCompositionRaw.isEmpty ? currentRawInput : activeCompositionRaw
+            UserPhraseStore.shared.remove(pinyin: rawKey, word: word)
+            pendingDeleteWord = nil
+            deleteConfirmBar.isHidden = true
+            rebuildDisplayCandidates()
+            refreshTopBarState()
+            if isCandidatesExpanded {
+                expandedCandidateView.update(candidates: displayCandidates, resetFilter: false)
+            }
+        }
+    }
+
+    // MARK: - 展开态候选词网格覆盖层
     private func setupExpandedOverlay() {
         expandedCandidateView.isHidden = true
         expandedCandidateView.translatesAutoresizingMaskIntoConstraints = false
         expandedCandidateView.onSelectCandidate = { [weak self] idx in
             self?.selectCandidate(at: idx)
+        }
+        expandedCandidateView.onLongPressCandidate = { [weak self] idx in
+            self?.handleLongPressCandidate(at: idx)
         }
         expandedCandidateView.onCollapse = { [weak self] in
             self?.toggleExpandedCandidates()
@@ -1549,9 +2145,11 @@ final class CustomKeyboardViewController: UIInputViewController {
             self.dismissPasteBannerIfNeeded()
             self.textDocumentProxy.insertText(text)
             self.clipboardOverlay.isHidden = true
+            self.updateAdaptiveLayoutMetrics()
         }
         clipboardOverlay.onClose = { [weak self] in
             self?.clipboardOverlay.isHidden = true
+            self?.updateAdaptiveLayoutMetrics()
         }
         view.addSubview(clipboardOverlay)
 
@@ -1567,6 +2165,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         triggerFeedback()
         clipboardOverlay.reload()
         clipboardOverlay.isHidden = false
+        updateAdaptiveLayoutMetrics()
     }
 
     private func toggleExpandedCandidates() {
@@ -1580,6 +2179,8 @@ final class CustomKeyboardViewController: UIInputViewController {
         topBar.isHidden = expanded
         expandedCandidateView.isHidden = !expanded
         keyboardContainer.isHidden = expanded
+        deleteConfirmBar.isHidden = true
+        updateAdaptiveLayoutMetrics()
 
         if expanded {
             let gen = nextGeneration()
@@ -1605,10 +2206,13 @@ final class CustomKeyboardViewController: UIInputViewController {
         keyboardContainer.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(keyboardContainer)
 
+        containerLeadingConstraint = keyboardContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4)
+        containerTrailingConstraint = keyboardContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4)
+
         NSLayoutConstraint.activate([
             keyboardContainer.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 6),
-            keyboardContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4),
-            keyboardContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4),
+            containerLeadingConstraint,
+            containerTrailingConstraint,
             keyboardContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -9)
         ])
 
@@ -1675,6 +2279,9 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     private func layoutPinyinRowsEqually() {
+        // 先强制完成 StackView 子行布局，保证后续坐标系转换 100% 精准
+        pinyinPanel.layoutIfNeeded()
+
         let totalW = pinyinRow1View.bounds.width
         let h1 = pinyinRow1View.bounds.height
         guard totalW > 0, h1 > 0 else { return }
@@ -1700,12 +2307,11 @@ final class CustomKeyboardViewController: UIInputViewController {
             cap.frame = CGRect(x: row3StartX + CGFloat(i) * (keyW + gap), y: 0, width: keyW, height: h3)
         }
 
-        let sideGap: CGFloat = 12
-        let sideBtnW = max(38, row3StartX - sideGap)
+        let sideGap: CGFloat = 10
+        let sideBtnW = max(36, row3StartX - sideGap)
         shiftKeyButton.frame = CGRect(x: 0, y: 0, width: sideBtnW, height: h3)
         pinyinBackspaceBtn.frame = CGRect(x: totalW - sideBtnW, y: 0, width: sideBtnW, height: h3)
 
-        // 缓存所有字母键相对 pinyinPanel 的坐标，彻底消除每次触摸时的 26 次 convert 开销
         rebuildCachedLetterFrames()
     }
 
@@ -1719,7 +2325,8 @@ final class CustomKeyboardViewController: UIInputViewController {
             unionRect = unionRect.union(rect)
         }
         cachedLetterFrames = frames
-        cachedLetterUnionRect = unionRect.insetBy(dx: -6, dy: -6)
+        //  generous 外扩，确保第三行底部与行间缝隙绝不漏触
+        cachedLetterUnionRect = unionRect.insetBy(dx: -12, dy: -10)
     }
 
     private func buildNumberPanel() {
@@ -1813,6 +2420,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         return stack
     }
 
+    // 底部行：123 + 中/英切换（参考图 2 原生 emoji 键位）+ 空格 + 发送/换行
     private func makeBottomRow(leftTitle: String, leftAction: Selector, showCustomBadge: Bool, enableSettingsLongPress: Bool) -> UIStackView {
         let row = UIStackView()
         row.axis = .horizontal
@@ -1825,6 +2433,10 @@ final class CustomKeyboardViewController: UIInputViewController {
             lp.delaysTouchesBegan = false
             leftBtn.addGestureRecognizer(lp)
         }
+
+        let langBtn = makeFunctionButton(title: "中", symbolName: nil, action: #selector(handleToggleLanguage))
+        langBtn.titleLabel?.font = .systemFont(ofSize: 16, weight: .medium)
+        langToggleButtons.append(langBtn)
 
         let spaceBtn = UIButton(type: .system)
         spaceBtn.setTitle(showCustomBadge ? "" : "␣", for: .normal)
@@ -1849,6 +2461,7 @@ final class CustomKeyboardViewController: UIInputViewController {
                 badgeLabel.trailingAnchor.constraint(equalTo: spaceBtn.trailingAnchor, constant: -9),
                 badgeLabel.bottomAnchor.constraint(equalTo: spaceBtn.bottomAnchor, constant: -5)
             ])
+            spaceBadgeLabels.append(badgeLabel)
         }
 
         let trackpadLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handleSpaceTrackpad(_:)))
@@ -1861,10 +2474,12 @@ final class CustomKeyboardViewController: UIInputViewController {
         returnKeyButtons.append(retBtn)
 
         row.addArrangedSubview(leftBtn)
+        row.addArrangedSubview(langBtn)
         row.addArrangedSubview(spaceBtn)
         row.addArrangedSubview(retBtn)
 
-        leftBtn.widthAnchor.constraint(equalTo: row.widthAnchor, multiplier: 0.22).isActive = true
+        leftBtn.widthAnchor.constraint(equalTo: row.widthAnchor, multiplier: 0.14).isActive = true
+        langBtn.widthAnchor.constraint(equalTo: row.widthAnchor, multiplier: 0.125).isActive = true
         retBtn.widthAnchor.constraint(equalTo: row.widthAnchor, multiplier: 0.23).isActive = true
         return row
     }
@@ -1910,7 +2525,71 @@ final class CustomKeyboardViewController: UIInputViewController {
         return btn
     }
 
-    // MARK: - 删除键长按连删 + 上滑清空 / 下滑恢复
+    // MARK: - 独立中/英状态切换与小写英文直出
+    @objc private func handleToggleLanguage() {
+        triggerFeedback()
+        if mode != .pinyin {
+            switchMode(to: .pinyin)
+        }
+        setEnglishMode(!isEnglishMode, commitComposing: true)
+    }
+
+    private func setEnglishMode(_ english: Bool, commitComposing: Bool) {
+        if isEnglishMode == english {
+            refreshLanguageUI()
+            return
+        }
+        isEnglishMode = english
+        currentNextWordSuggestions = []
+
+        if english && commitComposing && !currentPreedit.isEmpty {
+            let raw = (currentRawInput.isEmpty ? currentPreedit : currentRawInput)
+                .replacingOccurrences(of: " ", with: "")
+            let gen = nextGeneration()
+            rimeQueue.async { [weak self] in
+                self?.rimeBridge.clearComposition()
+                DispatchQueue.main.async {
+                    guard let self = self, self.isLatestGeneration(gen) else { return }
+                    self.resetComposingStateOnMain()
+                    if !raw.isEmpty {
+                        self.textDocumentProxy.insertText(raw)
+                    }
+                }
+            }
+        }
+
+        if english {
+            shiftState = .off
+        }
+        refreshLanguageUI()
+        refreshShiftAppearance()
+        refreshTopBarState()
+    }
+
+    private func refreshLanguageUI() {
+        let langTitle = isEnglishMode ? "英" : "中"
+        for btn in langToggleButtons {
+            btn.setTitle(langTitle, for: .normal)
+        }
+        let badgeText = isEnglishMode ? "EN" : "ii."
+        for lbl in spaceBadgeLabels {
+            lbl.text = badgeText
+        }
+        refreshLetterKeyCase()
+    }
+
+    private func refreshLetterKeyCase() {
+        // 中文拼音态保持大写键帽；英文直出态默认小写，按 Shift 时切大写
+        let showUpper = !isEnglishMode || (shiftState != .off)
+        for (lower, cap) in letterKeyViews {
+            let target = showUpper ? lower.uppercased() : lower
+            if cap.titleLabel.text != target {
+                cap.titleLabel.text = target
+            }
+        }
+    }
+
+    // MARK: - 删除键长按分段加速连删（1秒后提速）+ 上滑清空 / 下滑恢复
     @objc private func handleBackspaceLongPress(_ gesture: UILongPressGestureRecognizer) {
         let loc = gesture.location(in: view)
         switch gesture.state {
@@ -1918,13 +2597,19 @@ final class CustomKeyboardViewController: UIInputViewController {
             dismissPasteBannerIfNeeded()
             backspaceStartPoint = loc
             backspaceSwipeHandled = false
+            backspaceTickCount = 0
             backspaceSnapshotBefore = textDocumentProxy.documentContextBeforeInput ?? ""
             backspaceSnapshotAfter = textDocumentProxy.documentContextAfterInput ?? ""
             mediumFeedback.prepare()
 
             backspaceTimer?.invalidate()
-            backspaceTimer = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { [weak self] _ in
+            backspaceTimer = Timer.scheduledTimer(withTimeInterval: 0.045, repeats: true) { [weak self] _ in
                 guard let self = self, !self.backspaceSwipeHandled else { return }
+                self.backspaceTickCount += 1
+                // 前 1 秒每 2 拍删 1 次（90ms），1 秒后每拍删 1 次（45ms）加速
+                if self.backspaceTickCount <= 22 && (self.backspaceTickCount % 2 != 0) {
+                    return
+                }
                 self.performBackspace()
             }
 
@@ -1947,6 +2632,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             backspaceTimer?.invalidate()
             backspaceTimer = nil
             backspaceSwipeHandled = false
+            backspaceTickCount = 0
 
         default:
             break
@@ -1955,6 +2641,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     private func clearAllTextInInputBox() {
         mediumFeedback.impactOccurred()
+        currentNextWordSuggestions = []
         clearComposingUI()
 
         let liveBefore = textDocumentProxy.documentContextBeforeInput ?? ""
@@ -2042,7 +2729,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     private func moveCursorHorizontally(steps: Int) {
         guard steps != 0 else { return }
         let gen = nextGeneration()
-        let limit = isCandidatesExpanded ? 120 : 18
+        let limit = isCandidatesExpanded ? 120 : 12
         rimeQueue.async { [weak self] in
             guard let self = self else { return }
             if self.rimeBridge.isComposing() {
@@ -2092,7 +2779,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
     }
 
-    // MARK: - 拼音区多点触控 + 双指抢占结算（彻底根治快打吞键）
+    // MARK: - 拼音区瞬时按下触发（Touch-Down Commit，彻底根治快打漏键与不跟手）
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
         guard mode == .pinyin, !isTrackpadMode, !isCandidatesExpanded,
@@ -2105,55 +2792,20 @@ final class CustomKeyboardViewController: UIInputViewController {
             guard let hit = resolveTouchInPinyinPanel(at: pt),
                   let cap = letterKeyViews[hit.primary] else { continue }
 
-            // 新手指按下时，立即强制结算此前尚未抬起的前置触点，确保双手快打绝不吞键
-            for (existingId, existing) in activeTouches where !existing.committed {
-                activeTouches[existingId]?.committed = true
-                existing.cap.updateAppearance(highlighted: false)
-                triggerFeedback()
-                handleLetterInput(primary: existing.hit.primary, fallback: existing.hit.fallback)
-            }
-
             cap.updateAppearance(highlighted: true)
-            activeTouches[ObjectIdentifier(touch)] = TrackedTouch(cap: cap, hit: hit, committed: false)
-        }
-    }
+            highlightedTouches[ObjectIdentifier(touch)] = cap
 
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        super.touchesMoved(touches, with: event)
-        guard mode == .pinyin, !isTrackpadMode, !isCandidatesExpanded,
-              settingsOverlay.isHidden, clipboardOverlay.isHidden else { return }
-
-        for touch in touches {
-            let id = ObjectIdentifier(touch)
-            guard var tracked = activeTouches[id], !tracked.committed else { continue }
-            let pt = touch.location(in: pinyinPanel)
-            if let hit = resolveTouchInPinyinPanel(at: pt), let cap = letterKeyViews[hit.primary] {
-                if tracked.cap !== cap {
-                    tracked.cap.updateAppearance(highlighted: false)
-                    cap.updateAppearance(highlighted: true)
-                    tracked.cap = cap
-                }
-                tracked.hit = hit
-                activeTouches[id] = tracked
-            }
+            // 按下即刻提交，彻底消除抬起延迟与系统手势取消导致的漏键
+            triggerFeedback()
+            handleLetterInput(primary: hit.primary, fallback: hit.fallback)
         }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
-        guard mode == .pinyin, !isTrackpadMode, !isCandidatesExpanded,
-              settingsOverlay.isHidden, clipboardOverlay.isHidden else {
-            clearAllHighlights()
-            return
-        }
-
         for touch in touches {
-            let id = ObjectIdentifier(touch)
-            guard let tracked = activeTouches.removeValue(forKey: id) else { continue }
-            tracked.cap.updateAppearance(highlighted: false)
-            if !tracked.committed {
-                triggerFeedback()
-                handleLetterInput(primary: tracked.hit.primary, fallback: tracked.hit.fallback)
+            if let cap = highlightedTouches.removeValue(forKey: ObjectIdentifier(touch)) {
+                cap.updateAppearance(highlighted: false)
             }
         }
     }
@@ -2161,18 +2813,10 @@ final class CustomKeyboardViewController: UIInputViewController {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesCancelled(touches, with: event)
         for touch in touches {
-            let id = ObjectIdentifier(touch)
-            if let tracked = activeTouches.removeValue(forKey: id) {
-                tracked.cap.updateAppearance(highlighted: false)
+            if let cap = highlightedTouches.removeValue(forKey: ObjectIdentifier(touch)) {
+                cap.updateAppearance(highlighted: false)
             }
         }
-    }
-
-    private func clearAllHighlights() {
-        for (_, tracked) in activeTouches {
-            tracked.cap.updateAppearance(highlighted: false)
-        }
-        activeTouches.removeAll()
     }
 
     private func resolveTouchInPinyinPanel(at point: CGPoint) -> PinyinTouchCorrector.HitResult? {
@@ -2180,14 +2824,28 @@ final class CustomKeyboardViewController: UIInputViewController {
         return PinyinTouchCorrector.resolveKey(
             at: point,
             keyFrames: cachedLetterFrames,
-            currentPreedit: currentPreedit,
-            dynamicHitboxEnabled: settings.dynamicHitboxEnabled
+            currentPreedit: isEnglishMode ? "" : currentPreedit,
+            dynamicHitboxEnabled: !isEnglishMode && settings.dynamicHitboxEnabled
         )
     }
 
-    // MARK: - 字母输入与后台队列异步 Rime 引擎 + 邻键/不可能拼音纠错
+    // MARK: - 字母输入与后台队列异步 Rime 引擎
     private func handleLetterInput(primary: String, fallback: String?) {
         dismissPasteBannerIfNeeded()
+        deleteConfirmBar.isHidden = true
+        currentNextWordSuggestions = []
+
+        // 英文直出态或密码框：绕过 Rime 直接输出
+        if isEnglishMode || isSecureField {
+            let output = (shiftState != .off) ? primary.uppercased() : primary.lowercased()
+            textDocumentProxy.insertText(output)
+            if shiftState == .single {
+                shiftState = .off
+                refreshShiftAppearance()
+                refreshLetterKeyCase()
+            }
+            return
+        }
 
         if currentPreedit.isEmpty && shiftState != .off {
             textDocumentProxy.insertText(primary.uppercased())
@@ -2202,7 +2860,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         let altAscii = fallback?.unicodeScalars.first?.value
         let adjacentOn = settings.adjacentCorrectionEnabled
         let skipFirst = settings.skipFirstKeyCorrection
-        let limit = isCandidatesExpanded ? 120 : 18
+        let limit = isCandidatesExpanded ? 120 : 12
         let gen = nextGeneration()
 
         rimeQueue.async { [weak self] in
@@ -2210,7 +2868,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             let wasEmpty = !self.rimeBridge.isComposing()
             _ = self.rimeBridge.processKey(Int32(ascii), modifiers: 0)
 
-            // 1. 不可能拼音后缀实时修正（如 yiu -> you，解决图 1 问题）
+            // 1. 不可能拼音后缀实时修正（如 yiu -> you）
             if adjacentOn, let rawNow = self.rimeBridge.rawInput(), !rawNow.isEmpty {
                 if let fix = PinyinTouchCorrector.matchImpossibleSuffix(rawInput: rawNow, skipFirstKey: skipFirst) {
                     for _ in 0..<fix.deleteCount {
@@ -2222,12 +2880,12 @@ final class CustomKeyboardViewController: UIInputViewController {
                 }
             }
 
-            // 2. 若队列中已有更新按键在排队，跳过本次中间态快照以实现渲染合并
+            // 2. 渲染合并：若队列中已有后续按键，跳过中间态快照
             guard self.isLatestGeneration(gen) else { return }
 
             var snap = self.rimeBridge.fetchSnapshot(limit)
 
-            // 3. 兜底邻键纠错（无候选时自动尝试几何第二近邻键）
+            // 3. 兜底邻键纠错
             if adjacentOn,
                snap.candidates.isEmpty,
                !(wasEmpty && skipFirst),
@@ -2253,11 +2911,11 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     @objc private func handleShiftTap() {
         triggerFeedback()
-        let gen = nextGeneration()
-        let limit = isCandidatesExpanded ? 120 : 18
-        rimeQueue.async { [weak self] in
-            guard let self = self else { return }
-            if self.rimeBridge.isComposing() {
+        if !isEnglishMode && !currentPreedit.isEmpty {
+            let gen = nextGeneration()
+            let limit = isCandidatesExpanded ? 120 : 12
+            rimeQueue.async { [weak self] in
+                guard let self = self else { return }
                 _ = self.rimeBridge.processKey(0x27, modifiers: 0)
                 guard self.isLatestGeneration(gen) else { return }
                 let snap = self.rimeBridge.fetchSnapshot(limit)
@@ -2265,37 +2923,46 @@ final class CustomKeyboardViewController: UIInputViewController {
                     guard self.isLatestGeneration(gen) else { return }
                     self.applyRimeSnapshot(snap)
                 }
-            } else {
-                DispatchQueue.main.async {
-                    let now = CACurrentMediaTime()
-                    switch self.shiftState {
-                    case .locked:
-                        self.shiftState = .off
-                    case .single:
-                        self.shiftState = (now - self.lastShiftTapTime) < 0.35 ? .locked : .off
-                    case .off:
-                        self.shiftState = .single
-                    }
-                    self.lastShiftTapTime = now
-                    self.refreshShiftAppearance()
-                }
             }
+            return
         }
+
+        let now = CACurrentMediaTime()
+        switch shiftState {
+        case .locked:
+            shiftState = .off
+        case .single:
+            shiftState = (now - lastShiftTapTime) < 0.35 ? .locked : .off
+        case .off:
+            shiftState = .single
+        }
+        lastShiftTapTime = now
+        refreshShiftAppearance()
+        refreshLetterKeyCase()
     }
 
     @objc private func handleSpaceTap() {
         guard !isTrackpadMode else { return }
         dismissPasteBannerIfNeeded()
+        deleteConfirmBar.isHidden = true
         triggerFeedback()
 
-        // 优先走前端已排序的首候选（支持用户自造词与系统短语）
-        if !displayCandidates.isEmpty {
+        if !currentPreedit.isEmpty && !displayCandidates.isEmpty {
             selectCandidate(at: 0)
             return
         }
 
+        currentNextWordSuggestions = []
+        refreshTopBarState()
+
+        if isEnglishMode || isSecureField {
+            textDocumentProxy.insertText(" ")
+            if mode != .pinyin { switchMode(to: .pinyin) }
+            return
+        }
+
         let gen = nextGeneration()
-        let limit = isCandidatesExpanded ? 120 : 18
+        let limit = isCandidatesExpanded ? 120 : 12
         rimeQueue.async { [weak self] in
             guard let self = self else { return }
             if self.rimeBridge.isComposing() {
@@ -2319,7 +2986,16 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     @objc private func handleReturnTap() {
         dismissPasteBannerIfNeeded()
+        deleteConfirmBar.isHidden = true
+        currentNextWordSuggestions = []
         triggerFeedback()
+
+        if isEnglishMode || isSecureField || currentPreedit.isEmpty {
+            lastSingleCommitWord = ""
+            refreshTopBarState()
+            textDocumentProxy.insertText("\n")
+            return
+        }
 
         let gen = nextGeneration()
         rimeQueue.async { [weak self] in
@@ -2346,13 +3022,22 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     @objc private func handleBackspaceTap() {
         dismissPasteBannerIfNeeded()
+        deleteConfirmBar.isHidden = true
         triggerFeedback()
         performBackspace()
     }
 
     private func performBackspace() {
+        currentNextWordSuggestions = []
+        if isEnglishMode || isSecureField {
+            lastSingleCommitWord = ""
+            refreshTopBarState()
+            textDocumentProxy.deleteBackward()
+            return
+        }
+
         let gen = nextGeneration()
-        let limit = isCandidatesExpanded ? 120 : 18
+        let limit = isCandidatesExpanded ? 120 : 12
         rimeQueue.async { [weak self] in
             guard let self = self else { return }
             if self.rimeBridge.isComposing() {
@@ -2366,6 +3051,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             } else {
                 DispatchQueue.main.async {
                     self.lastSingleCommitWord = ""
+                    self.refreshTopBarState()
                     self.textDocumentProxy.deleteBackward()
                 }
             }
@@ -2375,10 +3061,12 @@ final class CustomKeyboardViewController: UIInputViewController {
     @objc private func handleSymbolTap(_ sender: UIButton) {
         guard let sym = sender.title(for: .normal) else { return }
         dismissPasteBannerIfNeeded()
+        deleteConfirmBar.isHidden = true
+        currentNextWordSuggestions = []
         triggerFeedback()
         lastSingleCommitWord = ""
 
-        if !displayCandidates.isEmpty {
+        if !currentPreedit.isEmpty && !displayCandidates.isEmpty {
             selectCandidate(at: 0)
             rimeQueue.async { [weak self] in
                 DispatchQueue.main.async {
@@ -2390,19 +3078,24 @@ final class CustomKeyboardViewController: UIInputViewController {
             }
         } else {
             textDocumentProxy.insertText(sym)
+            refreshTopBarState()
             if mode == .symbols || numberPanelAutoReturnSymbols.contains(sym) {
                 switchMode(to: .pinyin)
             }
         }
     }
 
-    // MARK: - 主线程应用 Rime 快照 + 自动记忆用户拆选词
+    // MARK: - 主线程应用 Rime 快照 + 自动记忆自造词 + 触发上屏后联想
     private func applyRimeSnapshot(_ snap: RimeSnapshot) {
+        var committedWord: String? = nil
         if let committed = snap.commitText, !committed.isEmpty {
             textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
             textDocumentProxy.unmarkText()
             textDocumentProxy.insertText(committed)
-            handleCommittedPhraseLearning(committed: committed)
+            committedWord = committed
+            if !isSecureField {
+                handleCommittedPhraseLearning(committed: committed)
+            }
         }
 
         let prevWasEmpty = currentPreedit.isEmpty
@@ -2412,8 +3105,10 @@ final class CustomKeyboardViewController: UIInputViewController {
 
         if !currentRawInput.isEmpty && activeCompositionRaw.isEmpty {
             activeCompositionRaw = currentRawInput
+            activeCompositionSpaced = currentPreedit
         } else if currentRawInput.count > activeCompositionRaw.count {
             activeCompositionRaw = currentRawInput
+            activeCompositionSpaced = currentPreedit
         }
 
         rebuildDisplayCandidates()
@@ -2424,11 +3119,16 @@ final class CustomKeyboardViewController: UIInputViewController {
                 textDocumentProxy.unmarkText()
             }
             activeCompositionRaw = ""
+            activeCompositionSpaced = ""
             activeSelectionSteps = 0
             if isCandidatesExpanded {
                 setExpandedCandidates(false)
             }
+            if let word = committedWord, !isSecureField, settings.nextWordPredictionEnabled {
+                currentNextWordSuggestions = NextWordPredictor.shared.predictions(after: word)
+            }
         } else {
+            currentNextWordSuggestions = []
             let safeLoc = max(0, min(snap.caretPosition, currentPreedit.utf16.count))
             textDocumentProxy.setMarkedText(currentPreedit, selectedRange: NSRange(location: safeLoc, length: 0))
             if isCandidatesExpanded {
@@ -2440,20 +3140,21 @@ final class CustomKeyboardViewController: UIInputViewController {
         refreshShiftAppearance()
     }
 
-    /// 记住多步单字拼出的词（如 mojian -> 摩 + 见 -> 摩见）以及连续两次单字上屏的词
     private func handleCommittedPhraseLearning(committed: String) {
         let now = CACurrentMediaTime()
         let rawToLearn = activeCompositionRaw.isEmpty ? currentRawInput : activeCompositionRaw
+        let spacedToLearn = activeCompositionSpaced.isEmpty ? nil : activeCompositionSpaced
 
         if activeSelectionSteps >= 2 && committed.count >= 2 && !rawToLearn.isEmpty {
-            UserPhraseStore.shared.record(pinyin: rawToLearn, word: committed)
+            UserPhraseStore.shared.record(pinyin: rawToLearn, spacedPinyin: spacedToLearn, word: committed)
             lastSingleCommitWord = ""
             lastSingleCommitPinyin = ""
         } else if committed.count == 1 && !rawToLearn.isEmpty {
             if !lastSingleCommitWord.isEmpty && (now - lastSingleCommitTime) <= 5.0 {
                 let combinedPinyin = lastSingleCommitPinyin + rawToLearn
+                let combinedSpaced = "\(lastSingleCommitPinyin) \(rawToLearn)"
                 let combinedWord = lastSingleCommitWord + committed
-                UserPhraseStore.shared.record(pinyin: combinedPinyin, word: combinedWord)
+                UserPhraseStore.shared.record(pinyin: combinedPinyin, spacedPinyin: combinedSpaced, word: combinedWord)
                 lastSingleCommitWord = ""
                 lastSingleCommitPinyin = ""
             } else {
@@ -2467,6 +3168,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
 
         activeCompositionRaw = ""
+        activeCompositionSpaced = ""
         activeSelectionSteps = 0
     }
 
@@ -2477,9 +3179,10 @@ final class CustomKeyboardViewController: UIInputViewController {
             .lowercased()
 
         currentLexiconMatches = rawKey.isEmpty ? [] : (systemLexiconMap[rawKey] ?? [])
-        // 仅在尚未进行部分选字（preedit 不含已选汉字）时置顶用户自造词
         let hasSelectedPrefix = currentPreedit.unicodeScalars.contains { $0.value >= 0x4E00 && $0.value <= 0x9FFF }
-        currentUserPhraseMatches = (!rawKey.isEmpty && !hasSelectedPrefix) ? UserPhraseStore.shared.matches(for: rawKey) : []
+        currentUserPhraseMatches = (!rawKey.isEmpty && !hasSelectedPrefix && !isSecureField)
+            ? UserPhraseStore.shared.matches(for: rawKey)
+            : []
 
         var seen = Set<String>()
         var base: [String] = []
@@ -2519,6 +3222,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         currentEmojiMatches = []
         displayCandidates = []
         activeCompositionRaw = ""
+        activeCompositionSpaced = ""
         activeSelectionSteps = 0
         if isCandidatesExpanded {
             setExpandedCandidates(false)
@@ -2539,6 +3243,21 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     private func selectCandidate(at index: Int) {
+        deleteConfirmBar.isHidden = true
+
+        // 处于上屏后联想态
+        if currentPreedit.isEmpty && !currentNextWordSuggestions.isEmpty {
+            guard index >= 0 && index < currentNextWordSuggestions.count else { return }
+            triggerFeedback()
+            let word = currentNextWordSuggestions[index]
+            textDocumentProxy.insertText(word)
+            currentNextWordSuggestions = settings.nextWordPredictionEnabled
+                ? NextWordPredictor.shared.predictions(after: word)
+                : []
+            refreshTopBarState()
+            return
+        }
+
         guard index >= 0 && index < displayCandidates.count else { return }
         triggerFeedback()
 
@@ -2548,7 +3267,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         let isEmoji = currentEmojiMatches.contains(selectedWord)
 
         if isLexicon || isUserPhrase || isEmoji {
-            if isUserPhrase {
+            if isUserPhrase && !isSecureField {
                 let rawKey = activeCompositionRaw.isEmpty ? currentRawInput : activeCompositionRaw
                 UserPhraseStore.shared.record(pinyin: rawKey, word: selectedWord)
             }
@@ -2559,6 +3278,10 @@ final class CustomKeyboardViewController: UIInputViewController {
                     guard let self = self, self.isLatestGeneration(gen) else { return }
                     self.resetComposingStateOnMain()
                     self.textDocumentProxy.insertText(selectedWord)
+                    if !self.isSecureField && self.settings.nextWordPredictionEnabled {
+                        self.currentNextWordSuggestions = NextWordPredictor.shared.predictions(after: selectedWord)
+                        self.refreshTopBarState()
+                    }
                 }
             }
             return
@@ -2566,12 +3289,13 @@ final class CustomKeyboardViewController: UIInputViewController {
 
         if activeCompositionRaw.isEmpty {
             activeCompositionRaw = currentRawInput
+            activeCompositionSpaced = currentPreedit
         }
         activeSelectionSteps += 1
 
         let rimeIndex = currentRimeCandidates.firstIndex(of: selectedWord) ?? 0
         let gen = nextGeneration()
-        let limit = isCandidatesExpanded ? 120 : 18
+        let limit = isCandidatesExpanded ? 120 : 12
 
         rimeQueue.async { [weak self] in
             guard let self = self else { return }
@@ -2595,17 +3319,22 @@ final class CustomKeyboardViewController: UIInputViewController {
             pasteBannerButton.isHidden = true
             clipboardEntryButton.isHidden = true
             candidateBar.isHidden = false
-            candidateBar.update(candidates: displayCandidates)
+            candidateBar.update(candidates: displayCandidates, showExpandArrow: true, highlightFirst: true)
+        } else if !currentNextWordSuggestions.isEmpty && !isSecureField && !isEnglishMode {
+            pasteBannerButton.isHidden = true
+            clipboardEntryButton.isHidden = true
+            candidateBar.isHidden = false
+            candidateBar.update(candidates: currentNextWordSuggestions, showExpandArrow: false, highlightFirst: false)
         } else {
             candidateBar.isHidden = true
-            clipboardEntryButton.isHidden = false
+            clipboardEntryButton.isHidden = isSecureField
             updatePasteBannerVisibility()
         }
     }
 
     private func refreshShiftAppearance() {
         let cfg = UIImage.SymbolConfiguration(pointSize: 19, weight: .regular)
-        if !currentPreedit.isEmpty {
+        if !isEnglishMode && !currentPreedit.isEmpty {
             shiftKeyButton.setImage(nil, for: .normal)
             shiftKeyButton.setTitle("分词", for: .normal)
             shiftKeyButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
@@ -2656,7 +3385,11 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     // MARK: - 剪贴板单次采集
     private func checkPasteboardOnAppear() {
-        guard hasFullAccess else { return }
+        guard hasFullAccess, !isSecureField else {
+            pendingPasteBannerText = nil
+            updatePasteBannerVisibility()
+            return
+        }
         let pb = UIPasteboard.general
         let count = pb.changeCount
         if count != lastProcessedPasteboardChangeCount {
@@ -2672,7 +3405,8 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     private func updatePasteBannerVisibility() {
-        guard currentPreedit.isEmpty, displayCandidates.isEmpty, let text = pendingPasteBannerText else {
+        guard !isSecureField, currentPreedit.isEmpty, displayCandidates.isEmpty,
+              currentNextWordSuggestions.isEmpty, let text = pendingPasteBannerText else {
             pasteBannerButton.isHidden = true
             return
         }
@@ -2705,9 +3439,9 @@ final class CustomKeyboardViewController: UIInputViewController {
     @objc private func switchToNumbers() { triggerFeedback(); switchMode(to: .numbers) }
     @objc private func switchToSymbols() { triggerFeedback(); switchMode(to: .symbols) }
 
-    // MARK: - 内置极简设置面板（长按 123 呼出）
+    // MARK: - 内置设置面板（含单手模式 + Rime 个人词库导出/导入/热重载）
     private func setupSettingsOverlay() {
-        settingsOverlay.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.14, alpha: 0.96) : UIColor(white: 0.96, alpha: 0.96) }
+        settingsOverlay.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.14, alpha: 0.97) : UIColor(white: 0.96, alpha: 0.97) }
         settingsOverlay.isHidden = true
         settingsOverlay.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(settingsOverlay)
@@ -2719,36 +3453,96 @@ final class CustomKeyboardViewController: UIInputViewController {
             settingsOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
 
-        let stack = UIStackView()
-        stack.axis = .vertical
-        stack.spacing = 12
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        settingsOverlay.addSubview(stack)
-
         let header = UIStackView()
         header.axis = .horizontal
+        header.translatesAutoresizingMaskIntoConstraints = false
         let titleLbl = UILabel()
         titleLbl.text = "键盘设置（长按 123 呼出）"
-        titleLbl.font = .systemFont(ofSize: 16, weight: .semibold)
+        titleLbl.font = .systemFont(ofSize: 15, weight: .semibold)
         let closeBtn = UIButton(type: .system)
         closeBtn.setTitle("完成", for: .normal)
-        closeBtn.titleLabel?.font = .systemFont(ofSize: 16, weight: .medium)
+        closeBtn.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
         closeBtn.addTarget(self, action: #selector(closeSettings), for: .touchUpInside)
         header.addArrangedSubview(titleLbl)
         header.addArrangedSubview(closeBtn)
-        stack.addArrangedSubview(header)
+        settingsOverlay.addSubview(header)
+
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        settingsOverlay.addSubview(scroll)
+
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stack)
 
         stack.addArrangedSubview(makeToggleRow("模糊音（白霜拼音模糊音方案）", isOn: settings.fuzzyPinyinEnabled, action: #selector(toggleFuzzy(_:))))
-        stack.addArrangedSubview(makeToggleRow("动态按键区（合法拼音吸附）", isOn: settings.dynamicHitboxEnabled, action: #selector(toggleDynamic(_:))))
+        stack.addArrangedSubview(makeToggleRow("动态按键区（边缘合法拼音吸附）", isOn: settings.dynamicHitboxEnabled, action: #selector(toggleDynamic(_:))))
         stack.addArrangedSubview(makeToggleRow("邻键纠错（无候选/非法拼音修正）", isOn: settings.adjacentCorrectionEnabled, action: #selector(toggleAdjacent(_:))))
         stack.addArrangedSubview(makeToggleRow("首键不参与纠错", isOn: settings.skipFirstKeyCorrection, action: #selector(toggleSkipFirst(_:))))
         stack.addArrangedSubview(makeToggleRow("Emoji 表情联想（候选第 2 位）", isOn: settings.emojiSuggestionEnabled, action: #selector(toggleEmoji(_:))))
+        stack.addArrangedSubview(makeToggleRow("上屏后高频联想", isOn: settings.nextWordPredictionEnabled, action: #selector(toggleNextWord(_:))))
+
+        // 单手模式分段选择
+        let oneHandRow = UIStackView()
+        oneHandRow.axis = .horizontal
+        oneHandRow.alignment = .center
+        let oneHandLbl = UILabel()
+        oneHandLbl.text = "单手模式"
+        oneHandLbl.font = .systemFont(ofSize: 14)
+        let seg = UISegmentedControl(items: ["关闭", "左手", "右手"])
+        seg.selectedSegmentIndex = min(2, max(0, settings.oneHandedMode))
+        seg.addTarget(self, action: #selector(changeOneHandMode(_:)), for: .valueChanged)
+        oneHandSegment = seg
+        oneHandRow.addArrangedSubview(oneHandLbl)
+        oneHandRow.addArrangedSubview(seg)
+        stack.addArrangedSubview(oneHandRow)
+
+        // 兼容电脑 Rime 的个人词库同步与热重载按钮组
+        let rimeActionRow = UIStackView()
+        rimeActionRow.axis = .horizontal
+        rimeActionRow.spacing = 8
+        rimeActionRow.distribution = .fillEqually
+        rimeActionRow.addArrangedSubview(makeSettingsActionButton("导出Rime词库", action: #selector(handleExportRimeDict)))
+        rimeActionRow.addArrangedSubview(makeSettingsActionButton("导入Rime词库", action: #selector(handleImportRimeDict)))
+        rimeActionRow.addArrangedSubview(makeSettingsActionButton("重载Rime引擎", action: #selector(handleRedeployRime)))
+        stack.addArrangedSubview(rimeActionRow)
+
+        settingsStatusLabel.font = .systemFont(ofSize: 12)
+        settingsStatusLabel.textColor = .secondaryLabel
+        settingsStatusLabel.textAlignment = .center
+        settingsStatusLabel.text = "自造词自动保存为 RimeUser/custom_user_phrases.dict.yaml"
+        stack.addArrangedSubview(settingsStatusLabel)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: settingsOverlay.topAnchor, constant: 16),
-            stack.leadingAnchor.constraint(equalTo: settingsOverlay.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: settingsOverlay.trailingAnchor, constant: -20)
+            header.topAnchor.constraint(equalTo: settingsOverlay.topAnchor, constant: 10),
+            header.leadingAnchor.constraint(equalTo: settingsOverlay.leadingAnchor, constant: 16),
+            header.trailingAnchor.constraint(equalTo: settingsOverlay.trailingAnchor, constant: -16),
+            header.heightAnchor.constraint(equalToConstant: 32),
+
+            scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 6),
+            scroll.leadingAnchor.constraint(equalTo: settingsOverlay.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: settingsOverlay.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: settingsOverlay.bottomAnchor, constant: -6),
+
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 4),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -10),
+            stack.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor, constant: -16)
         ])
+    }
+
+    private func makeSettingsActionButton(_ title: String, action: Selector) -> UIButton {
+        let btn = UIButton(type: .system)
+        btn.setTitle(title, for: .normal)
+        btn.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
+        btn.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.28, alpha: 1) : .white }
+        btn.layer.cornerRadius = 8
+        btn.layer.cornerCurve = .continuous
+        btn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        btn.addTarget(self, action: action, for: .touchUpInside)
+        return btn
     }
 
     private func makeToggleRow(_ title: String, isOn: Bool, action: Selector) -> UIStackView {
@@ -2757,9 +3551,10 @@ final class CustomKeyboardViewController: UIInputViewController {
         row.alignment = .center
         let lbl = UILabel()
         lbl.text = title
-        lbl.font = .systemFont(ofSize: 15)
+        lbl.font = .systemFont(ofSize: 14)
         let sw = UISwitch()
         sw.isOn = isOn
+        sw.transform = CGAffineTransform(scaleX: 0.85, y: 0.85)
         sw.addTarget(self, action: action, for: .valueChanged)
         row.addArrangedSubview(lbl)
         row.addArrangedSubview(sw)
@@ -2770,9 +3565,13 @@ final class CustomKeyboardViewController: UIInputViewController {
         guard gesture.state == .began else { return }
         impactFeedback.impactOccurred()
         settingsOverlay.isHidden = false
+        updateAdaptiveLayoutMetrics()
     }
 
-    @objc private func closeSettings() { settingsOverlay.isHidden = true }
+    @objc private func closeSettings() {
+        settingsOverlay.isHidden = true
+        updateAdaptiveLayoutMetrics()
+    }
 
     @objc private func toggleFuzzy(_ sender: UISwitch) {
         settings.fuzzyPinyinEnabled = sender.isOn
@@ -2783,10 +3582,51 @@ final class CustomKeyboardViewController: UIInputViewController {
     @objc private func toggleAdjacent(_ sender: UISwitch) { settings.adjacentCorrectionEnabled = sender.isOn }
     @objc private func toggleSkipFirst(_ sender: UISwitch) { settings.skipFirstKeyCorrection = sender.isOn }
     @objc private func toggleEmoji(_ sender: UISwitch) { settings.emojiSuggestionEnabled = sender.isOn }
+    @objc private func toggleNextWord(_ sender: UISwitch) { settings.nextWordPredictionEnabled = sender.isOn }
+
+    @objc private func changeOneHandMode(_ sender: UISegmentedControl) {
+        settings.oneHandedMode = sender.selectedSegmentIndex
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+    }
+
+    @objc private func handleExportRimeDict() {
+        triggerFeedback()
+        UserPhraseStore.shared.flushToDisk()
+        let yaml = UserPhraseStore.shared.exportRimeDictText()
+        if hasFullAccess {
+            UIPasteboard.general.string = yaml
+            lastProcessedPasteboardChangeCount = UIPasteboard.general.changeCount
+            settingsStatusLabel.text = "已复制标准 Rime 词库到剪贴板，可直接粘贴至电脑"
+        } else {
+            settingsStatusLabel.text = "已落盘至 RimeUser/custom_user_phrases.dict.yaml"
+        }
+    }
+
+    @objc private func handleImportRimeDict() {
+        triggerFeedback()
+        guard hasFullAccess, let text = UIPasteboard.general.string, !text.isEmpty else {
+            settingsStatusLabel.text = "请先复制电脑 Rime 词库内容并开启完全访问"
+            return
+        }
+        let count = UserPhraseStore.shared.importRimeDictText(text)
+        settingsStatusLabel.text = count > 0 ? "成功合并导入 \(count) 条 Rime 个人词条" : "未识别到有效的「词条<TAB>拼音」格式"
+    }
+
+    @objc private func handleRedeployRime() {
+        triggerFeedback()
+        settingsStatusLabel.text = "正在重新部署 Rime 词库..."
+        let schemaId = settings.fuzzyPinyinEnabled ? "rime_frost_fuzzy" : "rime_frost"
+        rimeQueue.async { [weak self] in
+            self?.rimeBridge.redeploy(withSchema: schemaId)
+            DispatchQueue.main.async {
+                self?.settingsStatusLabel.text = "Rime 引擎与用户目录已热重载完成"
+            }
+        }
+    }
 
     private func triggerFeedback() {
         impactFeedback.impactOccurred()
-        impactFeedback.prepare()
         UIDevice.current.playInputClick()
     }
 
