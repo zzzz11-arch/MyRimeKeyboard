@@ -1933,6 +1933,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         let timestamp: CFTimeInterval
     }
     private var lastCommitUndo: CommitUndoInfo?
+    private var undoCommitHideTimer: Timer?
 
     // 用户自造词跟踪
     private var activeCompositionRaw: String = ""
@@ -1977,6 +1978,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var containerTrailingConstraint: NSLayoutConstraint!
     private var clipboardLeadingConstraint: NSLayoutConstraint!
     private var clipboardTrailingConstraint: NSLayoutConstraint!
+    private var candidateBarLeadingConstraint: NSLayoutConstraint!
 
     private let topBar = UIView()
     private let candidateBar = CandidateBarView()
@@ -1985,6 +1987,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     private let bigBangOverlay = BigBangOverlayView()
     private let numpadTopBar = UIView()
     private let undoClearBannerButton = UIButton(type: .system)
+    private let undoCommitBannerButton = UIButton(type: .system)
 
     private let deleteConfirmBar = UIView()
     private let deleteConfirmLabel = UILabel()
@@ -2067,6 +2070,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         highlightedTouches.removeAll()
         lastSentMarkedPreedit = ""
         lastSentMarkedCaret = -1
+        clearCommitUndoState(refreshBar: false)
 
         lightFeedback.prepare()
         mediumFeedback.prepare()
@@ -2081,6 +2085,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         super.viewWillDisappear(animated)
         backspaceTimer?.invalidate()
         backspaceTimer = nil
+        clearCommitUndoState(refreshBar: false)
         isTrackpadMode = false
         for (_, cap) in highlightedTouches { cap.updateAppearance(highlighted: false) }
         highlightedTouches.removeAll()
@@ -2372,6 +2377,22 @@ final class CustomKeyboardViewController: UIInputViewController {
         undoClearBannerButton.addTarget(self, action: #selector(handleUndoClearTap), for: .touchUpInside)
         topBar.addSubview(undoClearBannerButton)
 
+        // 上屏后顶部左侧短暂出现的「↩ 撤回拼音」胶囊（与退格左滑共用同一套撤回逻辑）
+        undoCommitBannerButton.setTitle("↩ 撤回拼音", for: .normal)
+        undoCommitBannerButton.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .medium)
+        undoCommitBannerButton.setTitleColor(.systemBlue, for: .normal)
+        undoCommitBannerButton.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1.0, alpha: 0.16) : UIColor(white: 1.0, alpha: 0.94) }
+        undoCommitBannerButton.layer.cornerRadius = 11
+        undoCommitBannerButton.layer.cornerCurve = .continuous
+        undoCommitBannerButton.layer.shadowColor = UIColor.black.cgColor
+        undoCommitBannerButton.layer.shadowOpacity = 0.06
+        undoCommitBannerButton.layer.shadowOffset = CGSize(width: 0, height: 0.5)
+        undoCommitBannerButton.layer.shadowRadius = 1.2
+        undoCommitBannerButton.isHidden = true
+        undoCommitBannerButton.translatesAutoresizingMaskIntoConstraints = false
+        undoCommitBannerButton.addTarget(self, action: #selector(handleUndoCommitAction), for: .touchUpInside)
+        topBar.addSubview(undoCommitBannerButton)
+
         // 九宫格数字键盘专属顶栏
         numpadTopBar.isHidden = true
         numpadTopBar.translatesAutoresizingMaskIntoConstraints = false
@@ -2401,6 +2422,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         clipboardLeadingConstraint = clipboardEntryButton.leadingAnchor.constraint(equalTo: topBar.leadingAnchor)
         clipboardTrailingConstraint = clipboardEntryButton.trailingAnchor.constraint(equalTo: topBar.trailingAnchor)
         clipboardTrailingConstraint.isActive = true
+        candidateBarLeadingConstraint = candidateBar.leadingAnchor.constraint(equalTo: topBar.leadingAnchor)
 
         NSLayoutConstraint.activate([
             topBar.topAnchor.constraint(equalTo: view.topAnchor),
@@ -2410,7 +2432,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
             candidateBar.topAnchor.constraint(equalTo: topBar.topAnchor),
             candidateBar.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
-            candidateBar.leadingAnchor.constraint(equalTo: topBar.leadingAnchor),
+            candidateBarLeadingConstraint,
             candidateBar.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
 
             pasteBannerButton.topAnchor.constraint(equalTo: topBar.topAnchor, constant: 2),
@@ -2436,6 +2458,11 @@ final class CustomKeyboardViewController: UIInputViewController {
             undoClearBannerButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
             undoClearBannerButton.heightAnchor.constraint(equalToConstant: 36),
             undoClearBannerButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 200),
+
+            undoCommitBannerButton.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 8),
+            undoCommitBannerButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            undoCommitBannerButton.heightAnchor.constraint(equalToConstant: 34),
+            undoCommitBannerButton.widthAnchor.constraint(equalToConstant: 92),
 
             numpadTopBar.topAnchor.constraint(equalTo: topBar.topAnchor),
             numpadTopBar.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
@@ -3017,6 +3044,11 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     private func makeBackspaceButton() -> UIButton {
         let btn = makeFunctionButton(title: nil, symbolName: "delete.left", action: #selector(handleBackspaceTap))
+        let swipeLeft = UISwipeGestureRecognizer(target: self, action: #selector(handleBackspaceSwipeLeft(_:)))
+        swipeLeft.direction = .left
+        swipeLeft.cancelsTouchesInView = true
+        btn.addGestureRecognizer(swipeLeft)
+
         let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleBackspaceLongPress(_:)))
         lp.minimumPressDuration = 0.30; lp.allowableMovement = .greatestFiniteMagnitude; lp.delaysTouchesBegan = false
         btn.addGestureRecognizer(lp)
@@ -3040,7 +3072,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         if isEnglishMode == english { refreshLanguageUI(); return }
         isEnglishMode = english
         currentNextWordSuggestions = []
-        lastCommitUndo = nil
+        clearCommitUndoState(refreshBar: false)
 
         if english && commitComposing && (!currentPreedit.isEmpty || hasPendingRimeOps) {
             let gen = nextGeneration()
@@ -3088,7 +3120,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         switch gesture.state {
         case .began:
             dismissPasteBannerIfNeeded()
-            lastCommitUndo = nil
+            clearCommitUndoState(refreshBar: false)
             backspaceStartPoint = loc
             backspaceSwipeHandled = false
             backspaceTickCount = 0
@@ -3121,7 +3153,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     private func clearAllTextInInputBox() {
         if settings.hapticLevel > 0 { mediumFeedback.impactOccurred(); mediumFeedback.prepare() }
         currentNextWordSuggestions = []
-        lastCommitUndo = nil
+        clearCommitUndoState(refreshBar: false)
         clearComposingUI()
 
         let liveBefore = textDocumentProxy.documentContextBeforeInput ?? ""
@@ -3310,7 +3342,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
         currentNextWordSuggestions = []
-        lastCommitUndo = nil
+        clearCommitUndoState(refreshBar: false)
 
         if isEnglishMode || isSecureField {
             let output = (shiftState != .off) ? primary.uppercased() : primary.lowercased()
@@ -3428,7 +3460,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
 
         currentNextWordSuggestions = []
-        lastCommitUndo = nil
+        clearCommitUndoState(refreshBar: false)
 
         if isEnglishMode || isSecureField {
             performPlainSpaceOrDoublePeriod()
@@ -3449,11 +3481,11 @@ final class CustomKeyboardViewController: UIInputViewController {
                         self.appliedGeneration = gen
                         self.resetComposingStateOnMain()
                         let insertedCnt = self.insertTextWithPangu(customWord)
-                        self.lastCommitUndo = CommitUndoInfo(committedText: customWord, insertedCount: insertedCnt, rawPinyin: rawKey, timestamp: CACurrentMediaTime())
+                        self.recordCommitUndo(committedText: customWord, insertedCount: insertedCnt, rawPinyin: rawKey)
                         if !self.isSecureField && self.settings.nextWordPredictionEnabled {
                             self.currentNextWordSuggestions = NextWordPredictor.shared.predictions(after: customWord)
-                            self.refreshTopBarState()
                         }
+                        self.refreshTopBarState()
                     }
                 } else {
                     let rawBeforeSelect = rawKey
@@ -3512,7 +3544,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
         currentNextWordSuggestions = []
-        lastCommitUndo = nil
+        clearCommitUndoState(refreshBar: false)
         triggerFeedback()
 
         if isEnglishMode || isSecureField || (currentPreedit.isEmpty && !hasPendingRimeOps) {
@@ -3545,51 +3577,101 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
     }
 
+    private func recordCommitUndo(committedText: String, insertedCount: Int, rawPinyin: String) {
+        undoCommitHideTimer?.invalidate()
+        undoCommitHideTimer = nil
+        guard settings.undoCommitEnabled, !isSecureField, !isEnglishMode,
+              !committedText.isEmpty, !rawPinyin.isEmpty else {
+            self.lastCommitUndo = nil
+            return
+        }
+        self.lastCommitUndo = CommitUndoInfo(
+            committedText: committedText,
+            insertedCount: insertedCount,
+            rawPinyin: rawPinyin,
+            timestamp: CACurrentMediaTime()
+        )
+        let timeout = settings.undoCommitTimeout
+        undoCommitHideTimer = Timer.scheduledTimer(withTimeInterval: timeout, repeats: false) { [weak self] _ in
+            self?.clearCommitUndoState(refreshBar: true)
+        }
+    }
+
+    private func clearCommitUndoState(refreshBar: Bool) {
+        undoCommitHideTimer?.invalidate()
+        undoCommitHideTimer = nil
+        let hadUndo = (self.lastCommitUndo != nil)
+        self.lastCommitUndo = nil
+        if refreshBar && hadUndo {
+            refreshTopBarState()
+        }
+    }
+
+    private func isCommitUndoActive() -> Bool {
+        guard settings.undoCommitEnabled, !isEnglishMode, !isSecureField,
+              mode != .numpad, undoClearBannerButton.isHidden,
+              currentPreedit.isEmpty, displayCandidates.isEmpty,
+              let undo = lastCommitUndo else { return false }
+        return (CACurrentMediaTime() - undo.timestamp) <= settings.undoCommitTimeout
+    }
+
+    @objc private func handleBackspaceSwipeLeft(_ gesture: UISwipeGestureRecognizer) {
+        guard gesture.state == .ended else { return }
+        handleUndoCommitAction()
+    }
+
+    @objc private func handleUndoCommitAction() {
+        guard settings.undoCommitEnabled, !isEnglishMode, !isSecureField, currentPreedit.isEmpty,
+              let undo = lastCommitUndo else { return }
+        let elapsed = CACurrentMediaTime() - undo.timestamp
+        clearCommitUndoState(refreshBar: false)
+        guard elapsed <= settings.undoCommitTimeout else {
+            refreshTopBarState()
+            return
+        }
+        let before = textDocumentProxy.documentContextBeforeInput
+        let contextMatches = (before == nil || before!.isEmpty || before!.hasSuffix(undo.committedText))
+        guard contextMatches else {
+            refreshTopBarState()
+            return
+        }
+
+        triggerFeedback()
+        currentNextWordSuggestions = []
+        let delCount = max(undo.committedText.count, undo.insertedCount)
+        for _ in 0..<delCount { textDocumentProxy.deleteBackward() }
+
+        let gen = nextGeneration()
+        let limit = isCandidatesExpanded ? 120 : 18
+        let cleanedRaw = undo.rawPinyin.replacingOccurrences(of: " ", with: "")
+        rimeQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.rimeBridge.clearComposition()
+            for scalar in cleanedRaw.unicodeScalars {
+                _ = self.rimeBridge.processKey(Int32(scalar.value), modifiers: 0)
+            }
+            let snap = self.rimeBridge.fetchSnapshot(limit)
+            DispatchQueue.main.async {
+                guard self.isLatestGeneration(gen) else { return }
+                self.appliedGeneration = gen
+                self.applyRimeSnapshot(snap)
+            }
+        }
+    }
+
     @objc private func handleBackspaceTap() {
         dismissPasteBannerIfNeeded()
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
+        // 单点退格永远只删 1 个字，并立即取消撤回胶囊，彻底避免「借词取字」误触
+        clearCommitUndoState(refreshBar: false)
         triggerFeedback()
         performBackspace()
     }
 
     private func performBackspace() {
         currentNextWordSuggestions = []
-
-        // 上屏后按退格撤回原拼音：由独立开关 + 可调秒数严格控制
-        if !settings.undoCommitEnabled {
-            lastCommitUndo = nil
-        } else if !isEnglishMode, !isSecureField, currentPreedit.isEmpty,
-                  let undo = lastCommitUndo {
-            let elapsed = CACurrentMediaTime() - undo.timestamp
-            lastCommitUndo = nil
-            if elapsed <= settings.undoCommitTimeout {
-                let before = textDocumentProxy.documentContextBeforeInput
-                // 微信等 App 刚 unmarkText+insertText 后 documentContextBeforeInput 可能短暂为 nil/空，仅当明确非空且不匹配时才放弃撤回
-                let contextMatches = (before == nil || before!.isEmpty || before!.hasSuffix(undo.committedText))
-                if contextMatches {
-                    let delCount = max(undo.committedText.count, undo.insertedCount)
-                    for _ in 0..<delCount { textDocumentProxy.deleteBackward() }
-                    let gen = nextGeneration()
-                    let limit = isCandidatesExpanded ? 120 : 18
-                    let cleanedRaw = undo.rawPinyin.replacingOccurrences(of: " ", with: "")
-                    rimeQueue.async { [weak self] in
-                        guard let self = self else { return }
-                        self.rimeBridge.clearComposition()
-                        for scalar in cleanedRaw.unicodeScalars {
-                            _ = self.rimeBridge.processKey(Int32(scalar.value), modifiers: 0)
-                        }
-                        let snap = self.rimeBridge.fetchSnapshot(limit)
-                        DispatchQueue.main.async {
-                            guard self.isLatestGeneration(gen) else { return }
-                            self.appliedGeneration = gen
-                            self.applyRimeSnapshot(snap)
-                        }
-                    }
-                    return
-                }
-            }
-        }
+        clearCommitUndoState(refreshBar: false)
 
         if isEnglishMode || isSecureField {
             lastSingleCommitWord = ""
@@ -3630,7 +3712,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
         currentNextWordSuggestions = []
-        lastCommitUndo = nil
+        clearCommitUndoState(refreshBar: false)
         triggerFeedback()
         lastSingleCommitWord = ""
 
@@ -3682,7 +3764,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             let insertedCnt = insertTextWithPangu(committed)
             committedWord = committed
             if !isSecureField && !rawBeforeClear.isEmpty {
-                lastCommitUndo = CommitUndoInfo(committedText: committed, insertedCount: insertedCnt, rawPinyin: rawBeforeClear, timestamp: CACurrentMediaTime())
+                recordCommitUndo(committedText: committed, insertedCount: insertedCnt, rawPinyin: rawBeforeClear)
                 handleCommittedPhraseLearning(committed: committed)
             }
         }
@@ -3813,6 +3895,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
         if currentPreedit.isEmpty && !currentNextWordSuggestions.isEmpty {
             guard index >= 0 && index < currentNextWordSuggestions.count else { return }
+            clearCommitUndoState(refreshBar: false)
             triggerFeedback()
             let word = currentNextWordSuggestions[index]
             insertTextWithPangu(word)
@@ -3844,12 +3927,12 @@ final class CustomKeyboardViewController: UIInputViewController {
                     self.resetComposingStateOnMain()
                     let insertedCnt = self.insertTextWithPangu(selectedWord)
                     if !self.isSecureField && !rawKey.isEmpty {
-                        self.lastCommitUndo = CommitUndoInfo(committedText: selectedWord, insertedCount: insertedCnt, rawPinyin: rawKey, timestamp: CACurrentMediaTime())
+                        self.recordCommitUndo(committedText: selectedWord, insertedCount: insertedCnt, rawPinyin: rawKey)
                     }
                     if !self.isSecureField && self.settings.nextWordPredictionEnabled {
                         self.currentNextWordSuggestions = NextWordPredictor.shared.predictions(after: selectedWord)
-                        self.refreshTopBarState()
                     }
+                    self.refreshTopBarState()
                 }
             }
             return
@@ -3891,6 +3974,8 @@ final class CustomKeyboardViewController: UIInputViewController {
             pasteBigBangButton.isHidden = true
             clipboardEntryButton.isHidden = true
             undoClearBannerButton.isHidden = true
+            undoCommitBannerButton.isHidden = true
+            candidateBarLeadingConstraint.constant = 0
             return
         }
         numpadTopBar.isHidden = true
@@ -3901,6 +3986,8 @@ final class CustomKeyboardViewController: UIInputViewController {
             pasteBigBangButton.isHidden = true
             clipboardEntryButton.isHidden = true
             undoClearBannerButton.isHidden = true
+            undoCommitBannerButton.isHidden = true
+            candidateBarLeadingConstraint.constant = 0
             candidateBar.isHidden = false
             candidateBar.update(candidates: displayCandidates, showExpandArrow: true, highlightFirst: true)
         } else if !undoClearBannerButton.isHidden {
@@ -3908,13 +3995,21 @@ final class CustomKeyboardViewController: UIInputViewController {
             pasteBannerButton.isHidden = true
             pasteBigBangButton.isHidden = true
             clipboardEntryButton.isHidden = true
+            undoCommitBannerButton.isHidden = true
+            candidateBarLeadingConstraint.constant = 0
         } else if !currentNextWordSuggestions.isEmpty && !isSecureField && !isEnglishMode {
             pasteBannerButton.isHidden = true
             pasteBigBangButton.isHidden = true
             clipboardEntryButton.isHidden = true
+            let showUndoPill = isCommitUndoActive()
+            undoCommitBannerButton.isHidden = !showUndoPill
+            candidateBarLeadingConstraint.constant = showUndoPill ? 104 : 0
             candidateBar.isHidden = false
             candidateBar.update(candidates: currentNextWordSuggestions, showExpandArrow: false, highlightFirst: false)
         } else {
+            let showUndoPill = isCommitUndoActive()
+            undoCommitBannerButton.isHidden = !showUndoPill
+            candidateBarLeadingConstraint.constant = 0
             candidateBar.isHidden = true
             clipboardEntryButton.isHidden = isSecureField
             updatePasteBannerVisibility()
@@ -4137,7 +4232,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         stack.addArrangedSubview(makeToggleRow("上屏后高频联想", isOn: settings.nextWordPredictionEnabled, action: #selector(toggleNextWord(_:))).row)
 
         // 退格撤回已上屏拼音：独立开关 + 时限滑块
-        stack.addArrangedSubview(makeToggleRow("退格撤回已上屏拼音", isOn: settings.undoCommitEnabled, action: #selector(toggleUndoCommit(_:))).row)
+        stack.addArrangedSubview(makeToggleRow("上屏撤回原拼音（气泡/退格左滑）", isOn: settings.undoCommitEnabled, action: #selector(toggleUndoCommit(_:))).row)
         let (undoRow, undoLbl, undoSl) = makeSliderRow(
             title: String(format: "撤回有效时限：%.1f 秒", settings.undoCommitTimeout),
             min: 0.5, max: 5.0, value: Float(settings.undoCommitTimeout),
@@ -4302,6 +4397,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     @objc private func toggleUndoCommit(_ sender: UISwitch) {
         settings.undoCommitEnabled = sender.isOn
         undoTimeoutSlider?.isEnabled = sender.isOn
+        if !sender.isOn { clearCommitUndoState(refreshBar: true) }
     }
 
     @objc private func changeUndoCommitTimeout(_ sender: UISlider) {
