@@ -1,5 +1,7 @@
 import UIKit
 import QuartzCore
+import AudioToolbox
+import CoreText
 
 // MARK: - 键盘设置存储（键盘沙盒 UserDefaults，免 App Groups）
 final class KeyboardSettings {
@@ -109,6 +111,281 @@ final class KeyboardSettings {
     var lastDismissedPasteboardChangeCount: Int {
         get { defaults.object(forKey: Key.lastDismissedPasteCount) as? Int ?? -1 }
         set { defaults.set(newValue, forKey: Key.lastDismissedPasteCount) }
+    }
+}
+
+
+// MARK: - 系统字形可渲染性过滤（过滤 iOS 缺失字形 [?] 豆腐块与安卓私有区图标）
+final class GlyphRenderabilityFilter {
+    static let shared = GlyphRenderabilityFilter()
+    private var cache: [String: Bool] = [:]
+    private let lock = NSLock()
+    private let baseFont = UIFont.systemFont(ofSize: 20, weight: .regular)
+
+    func isRenderable(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        lock.lock()
+        if let cached = cache[text] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let result = computeRenderable(text)
+        lock.lock()
+        if cache.count > 2000 { cache.removeAll(keepingCapacity: true) }
+        cache[text] = result
+        lock.unlock()
+        return result
+    }
+
+    private func computeRenderable(_ text: String) -> Bool {
+        // 1. 过滤私有区（PUA，常见于安卓自定义表情/字体图标）及替换字符 U+FFFD
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if v == 0xFFFD { return false }
+            if (0xE000...0xF8FF).contains(v) || (0xF0000...0xFFFFD).contains(v) || (0x100000...0x10FFFD).contains(v) {
+                return false
+            }
+        }
+
+        // 2. 通过 CoreText 实际排版检查是否落入 .LastResort 缺字字体或产生 .notdef (glyph == 0)
+        let attr = NSAttributedString(string: text, attributes: [.font: baseFont])
+        let line = CTLineCreateWithAttributedString(attr)
+        guard let runs = CTLineGetGlyphRuns(line) as? [CTRun], !runs.isEmpty else { return false }
+
+        for run in runs {
+            let attrs = CTRunGetAttributes(run) as NSDictionary
+            if let ctFont = attrs[kCTFontAttributeName as NSString] {
+                let font = ctFont as! CTFont
+                let psName = CTFontCopyPostScriptName(font) as String
+                if psName.localizedCaseInsensitiveContains("LastResort") {
+                    return false
+                }
+            }
+            let glyphCount = CTRunGetGlyphCount(run)
+            if glyphCount <= 0 { continue }
+            var glyphs = [CGGlyph](repeating: 0, count: glyphCount)
+            CTRunGetGlyphs(run, CFRange(location: 0, length: glyphCount), &glyphs)
+            // 若非 ZWJ 序列且出现 .notdef (0)，说明系统无法渲染该字形
+            if !text.unicodeScalars.contains(where: { $0.value == 0x200D }) {
+                if glyphs.contains(0) { return false }
+            }
+        }
+        return true
+    }
+}
+
+// MARK: - 纯观测触控诊断日志（200 条满额提醒 + 一键导出 + 清空重测，不记录中文内容）
+final class TouchDiagnosticLogger {
+    static let shared = TouchDiagnosticLogger()
+    let maxEntries = 200
+
+    struct Record: Codable {
+        let tMs: Int64
+        let type: String   // DIRECT / EDGE_SNAP / DEAD_ZONE / FUNC_DROP / FAST_BKSP
+        let key: String
+        let dx: Double
+        let dy: Double
+        let extra: String
+    }
+
+    private let defaults = UserDefaults.standard
+    private let storageKey = "com.custom.ime.touchDiagLog.v1"
+    private let dismissedFullKey = "com.custom.ime.touchDiagFullDismissed.v1"
+    private let lock = NSLock()
+    private var records: [Record] = []
+    private var lastLetterKey: String = ""
+    private var lastLetterTime: CFTimeInterval = 0
+    private var lastLetterDx: Double = 0
+    private var lastLetterDy: Double = 0
+    private var pendingFuncDown: [String: CFTimeInterval] = [:]
+
+    var count: Int {
+        lock.lock()
+        let c = records.count
+        lock.unlock()
+        return c
+    }
+
+    var isFull: Bool { count >= maxEntries }
+
+    var shouldShowFullReminder: Bool {
+        lock.lock()
+        let full = records.count >= maxEntries
+        lock.unlock()
+        return full && !defaults.bool(forKey: dismissedFullKey)
+    }
+
+    private init() {
+        if let data = defaults.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode([Record].self, from: data) {
+            records = Array(decoded.prefix(maxEntries))
+        }
+    }
+
+    func dismissFullReminder() {
+        defaults.set(true, forKey: dismissedFullKey)
+    }
+
+    func clearAll() {
+        lock.lock()
+        records.removeAll()
+        lastLetterKey = ""
+        lastLetterTime = 0
+        pendingFuncDown.removeAll()
+        lock.unlock()
+        defaults.removeObject(forKey: storageKey)
+        defaults.set(false, forKey: dismissedFullKey)
+    }
+
+    func logLetterHit(type: String, key: String, fallback: String?, dx: CGFloat, dy: CGFloat, dynamicOn: Bool) -> Bool {
+        let now = CACurrentMediaTime()
+        let extra = "fb=\(fallback ?? "-")|dyn=\(dynamicOn ? 1 : 0)"
+        lock.lock()
+        lastLetterKey = key
+        lastLetterTime = now
+        lastLetterDx = Double(dx)
+        lastLetterDy = Double(dy)
+        let justBecameFull = appendLocked(Record(
+            tMs: Int64(Date().timeIntervalSince1970 * 1000),
+            type: type,
+            key: key,
+            dx: (Double(dx) * 10).rounded() / 10,
+            dy: (Double(dy) * 10).rounded() / 10,
+            extra: extra
+        ))
+        lock.unlock()
+        return justBecameFull
+    }
+
+    func logDeadZone(point: CGPoint, nearestKey: String, dx: CGFloat, dy: CGFloat) -> Bool {
+        let extra = String(format: "pt=%.1f,%.1f", point.x, point.y)
+        lock.lock()
+        let justBecameFull = appendLocked(Record(
+            tMs: Int64(Date().timeIntervalSince1970 * 1000),
+            type: "DEAD_ZONE",
+            key: nearestKey,
+            dx: (Double(dx) * 10).rounded() / 10,
+            dy: (Double(dy) * 10).rounded() / 10,
+            extra: extra
+        ))
+        lock.unlock()
+        return justBecameFull
+    }
+
+    func markFunctionDown(_ name: String) {
+        lock.lock()
+        pendingFuncDown[name] = CACurrentMediaTime()
+        lock.unlock()
+    }
+
+    func markFunctionResolved(_ name: String) {
+        lock.lock()
+        pendingFuncDown.removeValue(forKey: name)
+        lock.unlock()
+    }
+
+    func markFunctionDropped(_ name: String, reason: String) -> Bool {
+        let now = CACurrentMediaTime()
+        lock.lock()
+        guard let downTime = pendingFuncDown.removeValue(forKey: name) else {
+            lock.unlock()
+            return false
+        }
+        let holdMs = Int((now - downTime) * 1000)
+        let justBecameFull = appendLocked(Record(
+            tMs: Int64(Date().timeIntervalSince1970 * 1000),
+            type: "FUNC_DROP",
+            key: name,
+            dx: 0,
+            dy: 0,
+            extra: "holdMs=\(holdMs)|\(reason)"
+        ))
+        lock.unlock()
+        return justBecameFull
+    }
+
+    func recordBackspaceTap() -> Bool {
+        let now = CACurrentMediaTime()
+        lock.lock()
+        let dt = now - lastLetterTime
+        var justBecameFull = false
+        if !lastLetterKey.isEmpty && dt > 0 && dt <= 0.8 {
+            justBecameFull = appendLocked(Record(
+                tMs: Int64(Date().timeIntervalSince1970 * 1000),
+                type: "FAST_BKSP",
+                key: lastLetterKey,
+                dx: (lastLetterDx * 10).rounded() / 10,
+                dy: (lastLetterDy * 10).rounded() / 10,
+                extra: "dtMs=\(Int(dt * 1000))"
+            ))
+            lastLetterKey = ""
+        }
+        lock.unlock()
+        return justBecameFull
+    }
+
+    private func appendLocked(_ rec: Record) -> Bool {
+        guard records.count < maxEntries else { return false }
+        records.append(rec)
+        let becameFull = (records.count == maxEntries)
+        if becameFull || records.count % 10 == 0 {
+            let snap = records
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let self = self else { return }
+                if let data = try? JSONEncoder().encode(snap) {
+                    self.defaults.set(data, forKey: self.storageKey)
+                }
+            }
+        }
+        return becameFull
+    }
+
+    func flush() {
+        lock.lock()
+        let snap = records
+        lock.unlock()
+        if let data = try? JSONEncoder().encode(snap) {
+            defaults.set(data, forKey: storageKey)
+        }
+    }
+
+    func exportReportText() -> String {
+        lock.lock()
+        let snap = records
+        lock.unlock()
+
+        var typeCounts: [String: Int] = [:]
+        var keyOffsets: [String: (sumDx: Double, sumDy: Double, n: Int, fastBksp: Int)] = [:]
+        for r in snap {
+            typeCounts[r.type, default: 0] += 1
+            if r.type == "DIRECT" || r.type == "EDGE_SNAP" {
+                var cur = keyOffsets[r.key] ?? (0, 0, 0, 0)
+                cur.sumDx += r.dx; cur.sumDy += r.dy; cur.n += 1
+                keyOffsets[r.key] = cur
+            } else if r.type == "FAST_BKSP" {
+                var cur = keyOffsets[r.key] ?? (0, 0, 0, 0)
+                cur.fastBksp += 1
+                keyOffsets[r.key] = cur
+            }
+        }
+
+        var lines: [String] = []
+        lines.append("# MyRimeKeyboard Touch Diagnostic Report (\(snap.count)/\(maxEntries))")
+        lines.append("# Summary: DIRECT=\(typeCounts["DIRECT"] ?? 0) EDGE_SNAP=\(typeCounts["EDGE_SNAP"] ?? 0) DEAD_ZONE=\(typeCounts["DEAD_ZONE"] ?? 0) FUNC_DROP=\(typeCounts["FUNC_DROP"] ?? 0) FAST_BKSP=\(typeCounts["FAST_BKSP"] ?? 0)")
+        lines.append("# Per-Key Avg Offset (key: avgDx, avgDy, hits, fastBksp):")
+        for k in keyOffsets.keys.sorted() {
+            let st = keyOffsets[k]!
+            if st.n > 0 {
+                lines.append(String(format: "#   %@: dx=%.1f dy=%.1f n=%d fastBksp=%d", k, st.sumDx / Double(st.n), st.sumDy / Double(st.n), st.n, st.fastBksp))
+            }
+        }
+        lines.append("t_ms,type,key,dx,dy,extra")
+        for r in snap {
+            lines.append("\(r.tMs),\(r.type),\(r.key),\(r.dx),\(r.dy),\(r.extra)")
+        }
+        return lines.joined(separator: "\n") + "\n"
     }
 }
 
@@ -586,6 +863,7 @@ final class UserPhraseStore {
             ?? NSTemporaryDirectory()
         let userDir = (docDir as NSString).appendingPathComponent("RimeUser")
         try? FileManager.default.createDirectory(atPath: userDir, withIntermediateDirectories: true, attributes: nil)
+        ensureRimeInstallationYaml(userDir: userDir)
         return (userDir as NSString).appendingPathComponent("custom_user_phrases.dict.yaml")
     }
 
@@ -873,6 +1151,7 @@ final class EmojiLookup {
             let parts = line.split(separator: " ")
             guard parts.count >= 2 else { continue }
             let word = String(parts[0]), emoji = String(parts[1])
+            guard GlyphRenderabilityFilter.shared.isRenderable(emoji) else { continue }
             var list = map[word] ?? []
             if !list.contains(emoji) { list.append(emoji); map[word] = list }
         }
@@ -931,7 +1210,11 @@ final class EmojiLookup {
             (["衣服"], "👕"), (["鞋", "鞋子"], "👟"), (["皇冠"], "👑"), (["钻石"], "💎"), (["戒指", "结婚"], "💍"),
             (["警告", "注意", "危险"], "⚠️"), (["禁止", "严禁"], "🚫"), (["对", "完成", "通过", "确认"], "✅"),
             (["错", "错误", "失败"], "❌"), (["问号"], "❓"), (["满分", "百分百"], "💯"),
-            (["炸弹", "爆炸", "炸了"], "💣"), (["便便", "屎"], "💩"), (["鬼"], "👻"), (["机器人"], "🤖")
+            (["炸弹", "爆炸", "炸了"], "💣"), (["便便", "屎"], "💩"), (["鬼"], "👻"), (["机器人"], "🤖"),
+            (["早安", "早上好"], "☀️"), (["眼睛", "看", "盯"], "👀"), (["捂脸", "社死", "没眼看"], "🤦"),
+            (["狗头", "保命"], "🐶"), (["摸头", "安慰"], "🤗"), (["吃惊", "哇"], "😮"),
+            (["委屈", "可怜"], "🥺"), (["裂开", "崩溃"], "🤯"), (["比心", "笔芯"], "🫶"),
+            (["干饭", "好吃", "美味", "香"], "😋"), (["打卡", "签到"], "📍"), (["出发", "走起"], "🏃")
         ]
         for (words, emoji) in entries {
             for word in words {
@@ -1022,6 +1305,9 @@ final class PinyinTouchCorrector {
     struct HitResult {
         let primary: String
         let fallback: String?
+        let isDirect: Bool
+        let dx: CGFloat
+        let dy: CGFloat
     }
 
     static func resolveKey(
@@ -1083,7 +1369,14 @@ final class PinyinTouchCorrector {
         } else if let best = bestKey, best != primary, bestScoreSq <= maxFallbackSq {
             fallback = best
         }
-        return HitResult(primary: primary, fallback: fallback)
+        let hitFrame = keyFrames[primary] ?? .zero
+        return HitResult(
+            primary: primary,
+            fallback: fallback,
+            isDirect: (directKey != nil),
+            dx: point.x - hitFrame.midX,
+            dy: point.y - hitFrame.midY
+        )
     }
 
     static func matchImpossibleSuffix(rawInput: String, skipFirstKey: Bool) -> (deleteCount: Int, replacement: String)? {
@@ -1150,7 +1443,7 @@ private final class CandidateBarView: UIView {
     private var highlightFirstPill = true
     private var widthCache: [String: CGFloat] = [:]
 
-    private let candidateFont = UIFont.systemFont(ofSize: 20, weight: .regular)
+    private let candidateFont = UIFont.systemFont(ofSize: 19.5, weight: .regular)
     private let arrowHitWidth: CGFloat = 48
 
     private static let firstPillBgColor = UIColor { trait in
@@ -1281,10 +1574,10 @@ private final class CandidateBarView: UIView {
             let btn = buttonPool[idx]
             let textW = measuredWidth(for: btn.title(for: .normal) ?? "")
             let isPill = (idx == 0 && highlightFirstPill)
-            let btnH: CGFloat = isPill ? min(h - 8, 40) : min(h - 8, 38)
-            let btnW: CGFloat = isPill ? max(40, textW + 16) : (textW + 16)
+            let btnH: CGFloat = isPill ? min(h - 8, 38) : min(h - 4, 42)
+            let btnW: CGFloat = isPill ? max(38, textW + 14) : max(32, textW + 14)
             btn.frame = CGRect(x: x, y: (h - btnH) * 0.5, width: btnW, height: btnH)
-            x += btnW + 2
+            x += btnW
         }
         contentWidth = max(x + 6, clipContainer.bounds.width)
         let minOffset = min(0, clipContainer.bounds.width - contentWidth)
@@ -1698,12 +1991,12 @@ private final class ExpandedCandidateView: UIView {
         if len <= 2 { return 1 }
         if len <= 4 { return 2 }
         if len <= 6 { return 3 }
-        return 5
+        return 6
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let w = bounds.width, h = bounds.height, bottomH: CGFloat = 44, rightW: CGFloat = 56, topH = max(0, h - bottomH)
+        let w = bounds.width, h = bounds.height, bottomH: CGFloat = 42, rightW: CGFloat = 48, topH = max(0, h - bottomH)
 
         gridClipView.frame = CGRect(x: 0, y: 0, width: max(0, w - rightW), height: topH)
         rightTabBar.frame = CGRect(x: w - rightW, y: 0, width: rightW, height: topH)
@@ -1712,7 +2005,7 @@ private final class ExpandedCandidateView: UIView {
         bottomTopDivider.frame = CGRect(x: 0, y: 0, width: w, height: 0.5)
 
         collapseButton.frame = CGRect(x: 0, y: 0, width: rightW, height: 48)
-        let tabW: CGFloat = 44, tabH: CGFloat = 30, tabStartY = max(56, topH * 0.42)
+        let tabW: CGFloat = 40, tabH: CGFloat = 28, tabStartY = max(52, topH * 0.40)
         allTabButton.frame = CGRect(x: (rightW - tabW) * 0.5, y: tabStartY, width: tabW, height: tabH)
         singleTabButton.frame = CGRect(x: (rightW - tabW) * 0.5, y: tabStartY + tabH + 10, width: tabW, height: tabH)
 
@@ -1729,7 +2022,7 @@ private final class ExpandedCandidateView: UIView {
         rowSeparators.forEach { $0.removeFromSuperview() }
         rowSeparators.removeAll()
 
-        let areaW = gridClipView.bounds.width, rowH: CGFloat = 45, maxCols = 5
+        let areaW = gridClipView.bounds.width, rowH: CGFloat = 41, maxCols = 6
         var rows: [[(btn: UIButton, span: Int)]] = []
         var currentRow: [(btn: UIButton, span: Int)] = []
         var currentSpan = 0
@@ -1754,7 +2047,7 @@ private final class ExpandedCandidateView: UIView {
             for (colIndex, item) in row.enumerated() {
                 let cellW = areaW * CGFloat(item.span) / denom
                 if isAllMode && rowIndex == 0 && colIndex == 0 {
-                    item.btn.frame = CGRect(x: x + 6, y: y + 4, width: max(20, cellW - 12), height: rowH - 8)
+                    item.btn.frame = CGRect(x: x + 3, y: y + 3, width: max(20, cellW - 6), height: rowH - 6)
                 } else {
                     item.btn.frame = CGRect(x: x, y: y, width: cellW, height: rowH)
                 }
@@ -1989,6 +2282,9 @@ final class CustomKeyboardViewController: UIInputViewController {
     private let numpadTopBar = UIView()
     private let undoClearBannerButton = UIButton(type: .system)
     private let undoCommitBannerButton = UIButton(type: .system)
+    private let diagFullBannerButton = UIButton(type: .system)
+    private var diagExportButton: UIButton?
+    private var diagClearButton: UIButton?
 
     private let deleteConfirmBar = UIView()
     private let deleteConfirmLabel = UILabel()
@@ -2092,6 +2388,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         highlightedTouches.removeAll()
 
         UserPhraseStore.shared.flushToDisk()
+        TouchDiagnosticLogger.shared.flush()
         rimeQueue.async { [weak self] in
             self?.rimeBridge.clearComposition()
         }
@@ -2289,6 +2586,31 @@ final class CustomKeyboardViewController: UIInputViewController {
         view.layoutIfNeeded()
     }
 
+
+    private var rimeUserDir: String {
+        let docDir = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true).first
+            ?? NSTemporaryDirectory()
+        let userDir = (docDir as NSString).appendingPathComponent("RimeUser")
+        try? FileManager.default.createDirectory(atPath: userDir, withIntermediateDirectories: true, attributes: nil)
+        return userDir
+    }
+
+    private func ensureRimeInstallationYaml(userDir: String) {
+        let syncDir = (userDir as NSString).appendingPathComponent("sync")
+        try? FileManager.default.createDirectory(atPath: syncDir, withIntermediateDirectories: true, attributes: nil)
+        let installPath = (userDir as NSString).appendingPathComponent("installation.yaml")
+        if !FileManager.default.fileExists(atPath: installPath) {
+            let content = """
+            distribution_code_name: MyRimeKeyboard
+            distribution_name: MyRimeKeyboard
+            distribution_version: "1.3"
+            installation_id: "MyRimeKeyboard-iOS"
+            sync_dir: "\(syncDir)"
+            """
+            try? content.write(toFile: installPath, atomically: true, encoding: .utf8)
+        }
+    }
+
     private func setupRimeEngine() {
         let sharedDir = Bundle.main.path(forResource: "SharedSupport", ofType: nil)
             ?? (Bundle.main.bundlePath + "/SharedSupport")
@@ -2394,6 +2716,18 @@ final class CustomKeyboardViewController: UIInputViewController {
         undoCommitBannerButton.addTarget(self, action: #selector(handleUndoCommitAction), for: .touchUpInside)
         topBar.addSubview(undoCommitBannerButton)
 
+        // 触控诊断日志满 200 条提醒胶囊（空闲态显示，轻点直接复制导出）
+        diagFullBannerButton.setTitle("触控日志已满 200 条 · 轻点导出", for: .normal)
+        diagFullBannerButton.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .medium)
+        diagFullBannerButton.setTitleColor(.systemOrange, for: .normal)
+        diagFullBannerButton.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1.0, alpha: 0.14) : UIColor(white: 1.0, alpha: 0.94) }
+        diagFullBannerButton.layer.cornerRadius = 11
+        diagFullBannerButton.layer.cornerCurve = .continuous
+        diagFullBannerButton.isHidden = true
+        diagFullBannerButton.translatesAutoresizingMaskIntoConstraints = false
+        diagFullBannerButton.addTarget(self, action: #selector(handleExportTouchLogFromBanner), for: .touchUpInside)
+        topBar.addSubview(diagFullBannerButton)
+
         // 九宫格数字键盘专属顶栏
         numpadTopBar.isHidden = true
         numpadTopBar.translatesAutoresizingMaskIntoConstraints = false
@@ -2464,6 +2798,11 @@ final class CustomKeyboardViewController: UIInputViewController {
             undoCommitBannerButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
             undoCommitBannerButton.heightAnchor.constraint(equalToConstant: 34),
             undoCommitBannerButton.widthAnchor.constraint(equalToConstant: 92),
+
+            diagFullBannerButton.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
+            diagFullBannerButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            diagFullBannerButton.heightAnchor.constraint(equalToConstant: 34),
+            diagFullBannerButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 210),
 
             numpadTopBar.topAnchor.constraint(equalTo: topBar.topAnchor),
             numpadTopBar.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
@@ -2553,7 +2892,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         let rawKey = (currentRawInput.isEmpty ? (activeCompositionRaw.isEmpty ? currentPreedit : activeCompositionRaw) : currentRawInput)
         pendingDeleteWord = nil
         deleteConfirmBar.isHidden = true
-        triggerFeedback()
+        triggerFeedback(.delete)
 
         // 仅清理自造词并写入本地黑名单，不调用 librime delete_candidate，避免破坏原有词频记忆或触发候选词重排
         // 剩余候选词（第 3、第 4...）将严格保持原排序自动顺位前移
@@ -2577,7 +2916,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         expandedCandidateView.onSelectCandidate = { [weak self] idx in self?.selectCandidate(at: idx) }
         expandedCandidateView.onLongPressCandidate = { [weak self] idx in self?.handleLongPressCandidate(at: idx) }
         expandedCandidateView.onCollapse = { [weak self] in self?.toggleExpandedCandidates() }
-        expandedCandidateView.onBackspace = { [weak self] in self?.triggerFeedback(); self?.performBackspace() }
+        expandedCandidateView.onBackspace = { [weak self] in self?.triggerFeedback(.delete); self?.performBackspace() }
         view.addSubview(expandedCandidateView)
 
         NSLayoutConstraint.activate([
@@ -2769,7 +3108,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         row2Caps = makeLetterCaps(["A", "S", "D", "F", "G", "H", "J", "K", "L"], into: pinyinRow2View)
         row3Caps = makeLetterCaps(["Z", "X", "C", "V", "B", "N", "M"], into: pinyinRow3View)
 
-        shiftKeyButton = makeFunctionButton(title: nil, symbolName: "shift", action: #selector(handleShiftTap))
+        shiftKeyButton = makeFunctionButton(title: nil, symbolName: "shift", action: #selector(handleShiftTap)); shiftKeyButton.accessibilityIdentifier = "shift"
         pinyinBackspaceBtn = makeBackspaceButton()
         pinyinRow3View.addSubview(shiftKeyButton)
         pinyinRow3View.addSubview(pinyinBackspaceBtn)
@@ -2973,14 +3312,14 @@ final class CustomKeyboardViewController: UIInputViewController {
         let row = UIStackView()
         row.axis = .horizontal; row.spacing = 6
 
-        let leftBtn = makeFunctionButton(title: leftTitle, symbolName: nil, action: leftAction)
+        let leftBtn = makeFunctionButton(title: leftTitle, symbolName: nil, action: leftAction); leftBtn.accessibilityIdentifier = "123"
         if enableSettingsLongPress {
             let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleOpenSettings(_:)))
             lp.minimumPressDuration = 0.45; lp.delaysTouchesBegan = false
             leftBtn.addGestureRecognizer(lp)
         }
 
-        let langBtn = makeFunctionButton(title: "中", symbolName: nil, action: #selector(handleToggleLanguage))
+        let langBtn = makeFunctionButton(title: "中", symbolName: nil, action: #selector(handleToggleLanguage)); langBtn.accessibilityIdentifier = "lang"
         let numpadLP = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPressLangToNumpad(_:)))
         numpadLP.minimumPressDuration = 0.45; numpadLP.delaysTouchesBegan = false
         langBtn.addGestureRecognizer(numpadLP)
@@ -2993,7 +3332,10 @@ final class CustomKeyboardViewController: UIInputViewController {
         spaceBtn.layer.cornerRadius = 8.5; spaceBtn.layer.cornerCurve = .continuous
         spaceBtn.layer.shadowColor = UIColor.black.cgColor; spaceBtn.layer.shadowOpacity = 0.14
         spaceBtn.layer.shadowOffset = CGSize(width: 0, height: 1); spaceBtn.layer.shadowRadius = 0.8
+        spaceBtn.accessibilityIdentifier = "space"
         spaceBtn.addTarget(self, action: #selector(handleSpaceTap), for: .touchUpInside)
+        spaceBtn.addTarget(self, action: #selector(handleFuncButtonTouchDown(_:)), for: .touchDown)
+        spaceBtn.addTarget(self, action: #selector(handleFuncButtonTouchCancel(_:)), for: [.touchUpOutside, .touchCancel])
 
         if showCustomBadge {
             let badgeLabel = UILabel()
@@ -3013,7 +3355,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         trackpadLP.minimumPressDuration = 0.20; trackpadLP.allowableMovement = .greatestFiniteMagnitude; trackpadLP.delaysTouchesBegan = false
         spaceBtn.addGestureRecognizer(trackpadLP)
 
-        let retBtn = makeFunctionButton(title: "换行", symbolName: nil, action: #selector(handleReturnTap))
+        let retBtn = makeFunctionButton(title: "换行", symbolName: nil, action: #selector(handleReturnTap)); retBtn.accessibilityIdentifier = "ret"
         returnKeyButtons.append(retBtn)
 
         row.addArrangedSubview(leftBtn); row.addArrangedSubview(langBtn); row.addArrangedSubview(spaceBtn); row.addArrangedSubview(retBtn)
@@ -3040,11 +3382,13 @@ final class CustomKeyboardViewController: UIInputViewController {
         btn.layer.shadowColor = UIColor.black.cgColor; btn.layer.shadowOpacity = 0.14
         btn.layer.shadowOffset = CGSize(width: 0, height: 1); btn.layer.shadowRadius = 0.8
         btn.addTarget(self, action: action, for: .touchUpInside)
+        btn.addTarget(self, action: #selector(handleFuncButtonTouchDown(_:)), for: .touchDown)
+        btn.addTarget(self, action: #selector(handleFuncButtonTouchCancel(_:)), for: [.touchUpOutside, .touchCancel])
         return btn
     }
 
     private func makeBackspaceButton() -> UIButton {
-        let btn = makeFunctionButton(title: nil, symbolName: "delete.left", action: #selector(handleBackspaceTap))
+        let btn = makeFunctionButton(title: nil, symbolName: "delete.left", action: #selector(handleBackspaceTap)); btn.accessibilityIdentifier = "bksp"
         let swipeLeft = UISwipeGestureRecognizer(target: self, action: #selector(handleBackspaceSwipeLeft(_:)))
         swipeLeft.direction = .left
         swipeLeft.cancelsTouchesInView = true
@@ -3056,16 +3400,31 @@ final class CustomKeyboardViewController: UIInputViewController {
         return btn
     }
 
+
+    @objc private func handleFuncButtonTouchDown(_ sender: UIButton) {
+        let name = sender.accessibilityIdentifier ?? sender.title(for: .normal) ?? "fn"
+        TouchDiagnosticLogger.shared.markFunctionDown(name)
+    }
+
+    @objc private func handleFuncButtonTouchCancel(_ sender: UIButton) {
+        let name = sender.accessibilityIdentifier ?? sender.title(for: .normal) ?? "fn"
+        if TouchDiagnosticLogger.shared.markFunctionDropped(name, reason: "cancel_or_outside") {
+            refreshTopBarState()
+        }
+    }
+
     // MARK: - 中/英状态切换 & 长按呼出九宫格
     @objc private func handleToggleLanguage() {
-        triggerFeedback()
+        TouchDiagnosticLogger.shared.markFunctionResolved("lang")
+        triggerFeedback(.modifier)
         if mode != .pinyin { switchMode(to: .pinyin) }
         setEnglishMode(!isEnglishMode, commitComposing: true)
     }
 
     @objc private func handleLongPressLangToNumpad(_ gesture: UILongPressGestureRecognizer) {
         guard gesture.state == .began else { return }
-        triggerFeedback()
+        TouchDiagnosticLogger.shared.markFunctionResolved("lang")
+        triggerFeedback(.modifier)
         switchMode(to: .numpad)
     }
 
@@ -3120,6 +3479,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         let loc = gesture.location(in: view)
         switch gesture.state {
         case .began:
+            TouchDiagnosticLogger.shared.markFunctionResolved("bksp")
             dismissPasteBannerIfNeeded()
             clearCommitUndoState(refreshBar: false)
             backspaceStartPoint = loc
@@ -3190,6 +3550,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         let loc = gesture.location(in: view)
         switch gesture.state {
         case .began:
+            TouchDiagnosticLogger.shared.markFunctionResolved("space")
             isTrackpadMode = true; trackpadLastPoint = loc; trackpadAccX = 0; trackpadAccY = 0
             if settings.hapticLevel > 0 {
                 lightFeedback.impactOccurred()
@@ -3300,12 +3661,41 @@ final class CustomKeyboardViewController: UIInputViewController {
 
         for touch in touches {
             let pt = touch.location(in: pinyinPanel)
-            guard let hit = resolveTouchInPinyinPanel(at: pt),
-                  let cap = letterKeyViews[hit.primary] else { continue }
-            cap.updateAppearance(highlighted: true)
-            highlightedTouches[ObjectIdentifier(touch)] = cap
-            triggerFeedback()
-            handleLetterInput(primary: hit.primary, fallback: hit.fallback)
+            if let hit = resolveTouchInPinyinPanel(at: pt),
+               let cap = letterKeyViews[hit.primary] {
+                let hitType = hit.isDirect ? "DIRECT" : "EDGE_SNAP"
+                _ = TouchDiagnosticLogger.shared.logLetterHit(
+                    type: hitType,
+                    key: hit.primary,
+                    fallback: hit.fallback,
+                    dx: hit.dx,
+                    dy: hit.dy,
+                    dynamicOn: !isEnglishMode && settings.dynamicHitboxEnabled
+                )
+                cap.updateAppearance(highlighted: true)
+                highlightedTouches[ObjectIdentifier(touch)] = cap
+                triggerFeedback(.regular)
+                handleLetterInput(primary: hit.primary, fallback: hit.fallback)
+            } else if pinyinPanel.bounds.contains(pt),
+                      !cachedLetterFrames.isEmpty {
+                // 记录落在拼音面板内但处于字母热区之外（死区/缝隙）的触控，排除功能按钮区域
+                let inShift = shiftKeyButton.convert(shiftKeyButton.bounds, to: pinyinPanel).contains(pt)
+                let inBksp = pinyinBackspaceBtn.convert(pinyinBackspaceBtn.bounds, to: pinyinPanel).contains(pt)
+                let inBottomRow = pt.y > pinyinRow3View.frame.maxY + 2
+                if !inShift && !inBksp && !inBottomRow {
+                    var nearestKey = "?"
+                    var bestDistSq: CGFloat = .greatestFiniteMagnitude
+                    var bestDx: CGFloat = 0, bestDy: CGFloat = 0
+                    for (k, f) in cachedLetterFrames {
+                        let dx = pt.x - f.midX, dy = pt.y - f.midY
+                        let d2 = dx * dx + dy * dy
+                        if d2 < bestDistSq { bestDistSq = d2; nearestKey = k; bestDx = dx; bestDy = dy }
+                    }
+                    if TouchDiagnosticLogger.shared.logDeadZone(point: pt, nearestKey: nearestKey, dx: bestDx, dy: bestDy) {
+                        refreshTopBarState()
+                    }
+                }
+            }
         }
     }
 
@@ -3421,7 +3811,8 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     @objc private func handleShiftTap() {
-        triggerFeedback()
+        TouchDiagnosticLogger.shared.markFunctionResolved("shift")
+        triggerFeedback(.modifier)
         if !isEnglishMode && (!currentPreedit.isEmpty || hasPendingRimeOps) {
             let gen = nextGeneration()
             let limit = isCandidatesExpanded ? 120 : 18
@@ -3461,6 +3852,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     @objc private func handleSpaceTap() {
+        TouchDiagnosticLogger.shared.markFunctionResolved("space")
         guard !isTrackpadMode else { return }
         dismissPasteBannerIfNeeded()
         undoClearBannerButton.isHidden = true
@@ -3553,6 +3945,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     @objc private func handleReturnTap() {
+        TouchDiagnosticLogger.shared.markFunctionResolved("ret")
         dismissPasteBannerIfNeeded()
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
@@ -3630,6 +4023,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     @objc private func handleBackspaceSwipeLeft(_ gesture: UISwipeGestureRecognizer) {
         guard gesture.state == .ended else { return }
+        TouchDiagnosticLogger.shared.markFunctionResolved("bksp")
         handleUndoCommitAction()
     }
 
@@ -3673,12 +4067,14 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     @objc private func handleBackspaceTap() {
+        TouchDiagnosticLogger.shared.markFunctionResolved("bksp")
+        _ = TouchDiagnosticLogger.shared.recordBackspaceTap()
         dismissPasteBannerIfNeeded()
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
         // 单点退格永远只删 1 个字，并立即取消撤回胶囊，彻底避免「借词取字」误触
         clearCommitUndoState(refreshBar: false)
-        triggerFeedback()
+        triggerFeedback(.delete)
         performBackspace()
     }
 
@@ -3856,10 +4252,11 @@ final class CustomKeyboardViewController: UIInputViewController {
         var base: [String] = []
         base.reserveCapacity(currentLexiconMatches.count + currentUserPhraseMatches.count + currentRimeCandidates.count + 4)
 
-        for item in currentLexiconMatches where !blocked.contains(item) && seen.insert(item).inserted { base.append(item) }
-        for item in currentUserPhraseMatches where !blocked.contains(item) && seen.insert(item).inserted { base.append(item) }
-        for item in currentCorrectedCandidates where !blocked.contains(item) && seen.insert(item).inserted { base.append(item) }
-        for item in currentRimeCandidates where !blocked.contains(item) && seen.insert(item).inserted { base.append(item) }
+        let isValidGlyph: (String) -> Bool = { GlyphRenderabilityFilter.shared.isRenderable($0) }
+        for item in currentLexiconMatches where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
+        for item in currentUserPhraseMatches where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
+        for item in currentCorrectedCandidates where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
+        for item in currentRimeCandidates where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
 
         if !currentDynamicShortcuts.isEmpty {
             let toInsert = currentDynamicShortcuts.filter { seen.insert($0).inserted }
@@ -3870,7 +4267,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
 
         if settings.emojiSuggestionEnabled, let firstWord = base.first {
-            currentEmojiMatches = EmojiLookup.shared.emojis(for: firstWord).filter { !seen.contains($0) }
+            currentEmojiMatches = EmojiLookup.shared.emojis(for: firstWord).filter { !seen.contains($0) && isValidGlyph($0) }
             if !currentEmojiMatches.isEmpty {
                 base.insert(contentsOf: currentEmojiMatches, at: min(1, base.count))
             }
@@ -3991,6 +4388,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             clipboardEntryButton.isHidden = true
             undoClearBannerButton.isHidden = true
             undoCommitBannerButton.isHidden = true
+            diagFullBannerButton.isHidden = true
             candidateBarLeadingConstraint.constant = 0
             return
         }
@@ -4003,6 +4401,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             clipboardEntryButton.isHidden = true
             undoClearBannerButton.isHidden = true
             undoCommitBannerButton.isHidden = true
+            diagFullBannerButton.isHidden = true
             candidateBarLeadingConstraint.constant = 0
             candidateBar.isHidden = false
             candidateBar.update(candidates: displayCandidates, showExpandArrow: true, highlightFirst: true)
@@ -4012,6 +4411,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             pasteBigBangButton.isHidden = true
             clipboardEntryButton.isHidden = true
             undoCommitBannerButton.isHidden = true
+            diagFullBannerButton.isHidden = true
             candidateBarLeadingConstraint.constant = 0
         } else if !currentNextWordSuggestions.isEmpty && !isSecureField && !isEnglishMode {
             pasteBannerButton.isHidden = true
@@ -4019,6 +4419,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             clipboardEntryButton.isHidden = true
             let showUndoPill = isCommitUndoActive()
             undoCommitBannerButton.isHidden = !showUndoPill
+            diagFullBannerButton.isHidden = true
             candidateBarLeadingConstraint.constant = showUndoPill ? 104 : 0
             candidateBar.isHidden = false
             candidateBar.update(candidates: currentNextWordSuggestions, showExpandArrow: false, highlightFirst: false)
@@ -4029,6 +4430,8 @@ final class CustomKeyboardViewController: UIInputViewController {
             candidateBar.isHidden = true
             clipboardEntryButton.isHidden = isSecureField
             updatePasteBannerVisibility()
+            let showDiagFull = !showUndoPill && pasteBannerButton.isHidden && TouchDiagnosticLogger.shared.shouldShowFullReminder
+            diagFullBannerButton.isHidden = !showDiagFull
         }
     }
 
@@ -4198,9 +4601,9 @@ final class CustomKeyboardViewController: UIInputViewController {
         refreshTopBarState()
     }
 
-    @objc private func switchToPinyin() { triggerFeedback(); switchMode(to: .pinyin) }
-    @objc private func switchToNumbers() { triggerFeedback(); switchMode(to: .numbers) }
-    @objc private func switchToSymbols() { triggerFeedback(); switchMode(to: .symbols) }
+    @objc private func switchToPinyin() { TouchDiagnosticLogger.shared.markFunctionResolved("123"); triggerFeedback(.modifier); switchMode(to: .pinyin) }
+    @objc private func switchToNumbers() { TouchDiagnosticLogger.shared.markFunctionResolved("123"); triggerFeedback(.modifier); switchMode(to: .numbers) }
+    @objc private func switchToSymbols() { TouchDiagnosticLogger.shared.markFunctionResolved("123"); triggerFeedback(.modifier); switchMode(to: .symbols) }
 
     // MARK: - 内置设置面板（长按 123 呼出）
     private func setupSettingsOverlay() {
@@ -4260,7 +4663,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         stack.addArrangedSubview(undoRow)
 
         // 系统按键音效开关（跟随系统键盘音与静音键）
-        stack.addArrangedSubview(makeToggleRow("按键音效（跟随系统）", isOn: settings.keySoundEnabled, action: #selector(toggleKeySound(_:))).row)
+        stack.addArrangedSubview(makeToggleRow("按键音效（iOS 原生系统音）", isOn: settings.keySoundEnabled, action: #selector(toggleKeySound(_:))).row)
 
         // 光标滑动速度调节滑块
         let (speedRow, speedLbl, _) = makeSliderRow(
@@ -4292,11 +4695,23 @@ final class CustomKeyboardViewController: UIInputViewController {
         oneHandRow.addArrangedSubview(oneHandLbl); oneHandRow.addArrangedSubview(seg)
         stack.addArrangedSubview(oneHandRow)
 
-        // 兼容电脑 Rime 词库同步与热重载
+        // 触控诊断日志（满 200 条提醒 + 一键复制导出 + 清空重测）
+        let diagRow = UIStackView()
+        diagRow.axis = .horizontal; diagRow.spacing = 8; diagRow.distribution = .fillEqually
+        let expDiagBtn = makeSettingsActionButton("导出触控日志(0/200)", action: #selector(handleExportTouchLog))
+        let clrDiagBtn = makeSettingsActionButton("清空日志", action: #selector(handleClearTouchLog))
+        clrDiagBtn.setTitleColor(.systemRed, for: .normal)
+        diagExportButton = expDiagBtn
+        diagClearButton = clrDiagBtn
+        diagRow.addArrangedSubview(expDiagBtn)
+        diagRow.addArrangedSubview(clrDiagBtn)
+        stack.addArrangedSubview(diagRow)
+
+        // Rime 原生 userdb.txt 双向无损同步与热重载
         let rimeActionRow = UIStackView()
         rimeActionRow.axis = .horizontal; rimeActionRow.spacing = 8; rimeActionRow.distribution = .fillEqually
-        rimeActionRow.addArrangedSubview(makeSettingsActionButton("导出Rime词库", action: #selector(handleExportRimeDict)))
-        rimeActionRow.addArrangedSubview(makeSettingsActionButton("导入Rime词库", action: #selector(handleImportRimeDict)))
+        rimeActionRow.addArrangedSubview(makeSettingsActionButton("导出同步快照", action: #selector(handleExportRimeDict)))
+        rimeActionRow.addArrangedSubview(makeSettingsActionButton("导入同步快照", action: #selector(handleImportRimeDict)))
         rimeActionRow.addArrangedSubview(makeSettingsActionButton("重载Rime引擎", action: #selector(handleRedeployRime)))
         stack.addArrangedSubview(rimeActionRow)
 
@@ -4366,7 +4781,9 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     @objc private func handleOpenSettings(_ gesture: UILongPressGestureRecognizer) {
         guard gesture.state == .began else { return }
+        TouchDiagnosticLogger.shared.markFunctionResolved("123")
         if settings.hapticLevel > 0 { lightFeedback.impactOccurred(); lightFeedback.prepare() }
+        refreshDiagButtonTitle()
         settingsOverlay.isHidden = false
         view.bringSubviewToFront(settingsOverlay)
         updateAdaptiveLayoutMetrics()
@@ -4424,7 +4841,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     @objc private func toggleKeySound(_ sender: UISwitch) {
         settings.keySoundEnabled = sender.isOn
-        if sender.isOn { UIDevice.current.playInputClick() }
+        if sender.isOn { AudioServicesPlaySystemSound(1104) }
     }
 
     @objc private func changeCursorMoveSpeed(_ sender: UISlider) {
@@ -4444,27 +4861,148 @@ final class CustomKeyboardViewController: UIInputViewController {
         view.setNeedsLayout(); view.layoutIfNeeded()
     }
 
-    @objc private func handleExportRimeDict() {
-        triggerFeedback()
-        UserPhraseStore.shared.flushToDisk()
-        let yaml = UserPhraseStore.shared.exportRimeDictText()
+    private func refreshDiagButtonTitle() {
+        let c = TouchDiagnosticLogger.shared.count
+        let maxC = TouchDiagnosticLogger.shared.maxEntries
+        diagExportButton?.setTitle("导出触控日志(\(c)/\(maxC))", for: .normal)
+    }
+
+    @objc private func handleExportTouchLogFromBanner() {
+        triggerFeedback(.modifier)
+        let report = TouchDiagnosticLogger.shared.exportReportText()
+        TouchDiagnosticLogger.shared.dismissFullReminder()
         if hasFullAccess {
-            UIPasteboard.general.string = yaml
+            UIPasteboard.general.string = report
             settings.lastDismissedPasteboardChangeCount = UIPasteboard.general.changeCount
-            settingsStatusLabel.text = "已复制标准 Rime 词库到剪贴板，可直接粘贴至电脑"
+            diagFullBannerButton.setTitle("已复制 200 条日志 · 请在 123 清空重测", for: .normal)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.diagFullBannerButton.setTitle("触控日志已满 200 条 · 轻点导出", for: .normal)
+                self?.refreshTopBarState()
+            }
         } else {
-            settingsStatusLabel.text = "已落盘至 RimeUser/custom_user_phrases.dict.yaml"
+            refreshTopBarState()
         }
     }
 
+    @objc private func handleExportTouchLog() {
+        triggerFeedback(.modifier)
+        let c = TouchDiagnosticLogger.shared.count
+        let report = TouchDiagnosticLogger.shared.exportReportText()
+        TouchDiagnosticLogger.shared.dismissFullReminder()
+        if hasFullAccess {
+            UIPasteboard.general.string = report
+            settings.lastDismissedPasteboardChangeCount = UIPasteboard.general.changeCount
+            settingsStatusLabel.text = "已复制 \(c) 条触控诊断日志到剪贴板，可直接粘贴发给我分析"
+        } else {
+            settingsStatusLabel.text = "需开启「允许完全访问」才可将诊断日志复制到剪贴板"
+        }
+        refreshDiagButtonTitle()
+    }
+
+    @objc private func handleClearTouchLog() {
+        triggerFeedback(.delete)
+        TouchDiagnosticLogger.shared.clearAll()
+        refreshDiagButtonTitle()
+        refreshTopBarState()
+        settingsStatusLabel.text = "触控诊断日志已清空 (0/200)，可重新开始采样"
+    }
+
+    /// 导出 librime 原生 syncUserData() 生成的 *.userdb.txt 快照（供 HostApp 存入 iCloud/文件实现电脑无损双向合并）
+    @objc private func handleExportRimeDict() {
+        triggerFeedback(.modifier)
+        UserPhraseStore.shared.flushToDisk()
+        let userDir = rimeUserDir
+        ensureRimeInstallationYaml(userDir: userDir)
+        settingsStatusLabel.text = "正在执行 Rime 原生 userdb 同步导出..."
+
+        rimeQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.rimeBridge.syncUserData()
+
+            let syncRoot = (userDir as NSString).appendingPathComponent("sync")
+            var foundSnapshot: (name: String, content: String)? = nil
+            if let enumerator = FileManager.default.enumerator(atPath: syncRoot) {
+                while let rel = enumerator.nextObject() as? String {
+                    if rel.hasSuffix(".userdb.txt") && !rel.contains("DesktopImport") {
+                        let fullPath = (syncRoot as NSString).appendingPathComponent(rel)
+                        if let content = try? String(contentsOfFile: fullPath, encoding: .utf8), !content.isEmpty {
+                            // 优先选择当前主方案或体积最大的 userdb.txt
+                            if foundSnapshot == nil || content.count > foundSnapshot!.content.count {
+                                foundSnapshot = ((rel as NSString).lastPathComponent, content)
+                            }
+                        }
+                    }
+                }
+            }
+
+            DispatchQueue.main.async {
+                if let snap = foundSnapshot {
+                    let rowCount = snap.content.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("#") && !$0.hasPrefix("@") }.count
+                    if self.hasFullAccess {
+                        UIPasteboard.general.string = snap.content
+                        self.settings.lastDismissedPasteboardChangeCount = UIPasteboard.general.changeCount
+                        self.settingsStatusLabel.text = "已复制原生 \(snap.name)（\(rowCount)条），可在宿主 App 存至 iCloud/文件"
+                    } else {
+                        self.settingsStatusLabel.text = "已生成 \(snap.name)，开启完全访问后可一键复制导出"
+                    }
+                } else {
+                    let yaml = UserPhraseStore.shared.exportRimeDictText()
+                    if self.hasFullAccess {
+                        UIPasteboard.general.string = yaml
+                        self.settings.lastDismissedPasteboardChangeCount = UIPasteboard.general.changeCount
+                        self.settingsStatusLabel.text = "尚无 userdb 快照，已回退复制个人自造词表到剪贴板"
+                    } else {
+                        self.settingsStatusLabel.text = "已落盘至 RimeUser/custom_user_phrases.dict.yaml"
+                    }
+                }
+            }
+        }
+    }
+
+    /// 导入电脑端 userdb.txt 快照：写入独立设备目录 DesktopImport 并调用 librime syncUserData() 执行无损双向合并
     @objc private func handleImportRimeDict() {
-        triggerFeedback()
+        triggerFeedback(.modifier)
         guard hasFullAccess, let text = UIPasteboard.general.string, !text.isEmpty else {
-            settingsStatusLabel.text = "请先复制电脑 Rime 词库内容并开启完全访问"
+            settingsStatusLabel.text = "请先在宿主 App 选取电脑的 userdb.txt（或复制词库）再点导入"
             return
         }
-        let count = UserPhraseStore.shared.importRimeDictText(text)
-        settingsStatusLabel.text = count > 0 ? "成功合并导入 \(count) 条 Rime 个人词条" : "未识别到有效的「词条<TAB>拼音」格式"
+
+        let isNativeUserDb = text.contains("# Rime user dictionary") || text.contains("@/db_name")
+        if isNativeUserDb {
+            let userDir = rimeUserDir
+            ensureRimeInstallationYaml(userDir: userDir)
+            // 从快照头提取 db_name（如 rime_frost），缺失时默认 rime_frost
+            var dbName = settings.fuzzyPinyinEnabled ? "rime_frost_fuzzy" : "rime_frost"
+            for line in text.split(whereSeparator: \.isNewline).prefix(12) {
+                if line.hasPrefix("@/db_name\t") {
+                    let cols = line.split(separator: "\t")
+                    if cols.count >= 2 && !cols[1].isEmpty { dbName = String(cols[1]) }
+                    break
+                }
+            }
+
+            let importDir = ((userDir as NSString).appendingPathComponent("sync") as NSString).appendingPathComponent("DesktopImport")
+            try? FileManager.default.createDirectory(atPath: importDir, withIntermediateDirectories: true, attributes: nil)
+            let filePath = (importDir as NSString).appendingPathComponent("\(dbName).userdb.txt")
+            do {
+                try text.write(toFile: filePath, atomically: true, encoding: .utf8)
+            } catch {
+                settingsStatusLabel.text = "写入临时同步文件失败：\(error.localizedDescription)"
+                return
+            }
+
+            settingsStatusLabel.text = "正在调用 Rime 原生引擎无损合并 \(dbName).userdb.txt..."
+            rimeQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.rimeBridge.syncUserData()
+                DispatchQueue.main.async {
+                    self.settingsStatusLabel.text = "Rime 原生无损合并完成（已保留双端词频记忆，无权重冲突）"
+                }
+            }
+        } else {
+            let count = UserPhraseStore.shared.importRimeDictText(text)
+            settingsStatusLabel.text = count > 0 ? "成功合并导入 \(count) 条 Rime 个人词条" : "未识别到有效的 userdb.txt 或「词条<TAB>拼音」格式"
+        }
     }
 
     @objc private func handleRedeployRime() {
@@ -4483,7 +5021,13 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
     }
 
-    private func triggerFeedback() {
+    private enum KeySoundStyle {
+        case regular
+        case delete
+        case modifier
+    }
+
+    private func triggerFeedback(_ style: KeySoundStyle = .regular) {
         switch settings.hapticLevel {
         case 1:
             lightFeedback.impactOccurred()
@@ -4494,7 +5038,13 @@ final class CustomKeyboardViewController: UIInputViewController {
         default: break
         }
         if settings.keySoundEnabled {
-            UIDevice.current.playInputClick()
+            let soundID: SystemSoundID
+            switch style {
+            case .regular: soundID = 1104   // iOS 原生字母按键音
+            case .delete: soundID = 1155    // iOS 原生删除按键音
+            case .modifier: soundID = 1156  // iOS 原生功能键/空格音
+            }
+            AudioServicesPlaySystemSound(soundID)
         }
     }
 }
