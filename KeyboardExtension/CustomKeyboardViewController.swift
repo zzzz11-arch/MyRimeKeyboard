@@ -244,9 +244,10 @@ final class TouchDiagnosticLogger {
         defaults.set(false, forKey: dismissedFullKey)
     }
 
-    func logLetterHit(type: String, key: String, fallback: String?, dx: CGFloat, dy: CGFloat, dynamicOn: Bool) -> Bool {
+    func logLetterHit(type: String, key: String, fallback: String?, dx: CGFloat, dy: CGFloat, dynamicOn: Bool, detail: String? = nil) -> Bool {
         let now = CACurrentMediaTime()
-        let extra = "fb=\(fallback ?? "-")|dyn=\(dynamicOn ? 1 : 0)"
+        let baseExtra = "fb=\(fallback ?? "-")|dyn=\(dynamicOn ? 1 : 0)"
+        let extra = (detail?.isEmpty == false) ? "\(baseExtra)|\(detail!)" : baseExtra
         lock.lock()
         lastLetterKey = key
         lastLetterTime = now
@@ -365,7 +366,7 @@ final class TouchDiagnosticLogger {
         var keyOffsets: [String: (sumDx: Double, sumDy: Double, n: Int, fastBksp: Int)] = [:]
         for r in snap {
             typeCounts[r.type, default: 0] += 1
-            if r.type == "DIRECT" || r.type == "EDGE_SNAP" {
+            if r.type == "DIRECT" || r.type == "EDGE_SNAP" || r.type == "GLIDE_COMMIT" {
                 var cur = keyOffsets[r.key] ?? (0, 0, 0, 0)
                 cur.sumDx += r.dx; cur.sumDy += r.dy; cur.n += 1
                 keyOffsets[r.key] = cur
@@ -378,7 +379,7 @@ final class TouchDiagnosticLogger {
 
         var lines: [String] = []
         lines.append("# MyRimeKeyboard Touch Diagnostic Report (\(snap.count)/\(maxEntries))")
-        lines.append("# Summary: DIRECT=\(typeCounts["DIRECT"] ?? 0) EDGE_SNAP=\(typeCounts["EDGE_SNAP"] ?? 0) DEAD_ZONE=\(typeCounts["DEAD_ZONE"] ?? 0) FUNC_DROP=\(typeCounts["FUNC_DROP"] ?? 0) FAST_BKSP=\(typeCounts["FAST_BKSP"] ?? 0)")
+        lines.append("# Summary: DIRECT=\(typeCounts["DIRECT"] ?? 0) EDGE_SNAP=\(typeCounts["EDGE_SNAP"] ?? 0) GLIDE_COMMIT=\(typeCounts["GLIDE_COMMIT"] ?? 0) DEAD_ZONE=\(typeCounts["DEAD_ZONE"] ?? 0) FUNC_DROP=\(typeCounts["FUNC_DROP"] ?? 0) FAST_BKSP=\(typeCounts["FAST_BKSP"] ?? 0)")
         lines.append("# Per-Key Avg Offset (key: avgDx, avgDy, hits, fastBksp):")
         for k in keyOffsets.keys.sorted() {
             let st = keyOffsets[k]!
@@ -1335,11 +1336,11 @@ final class PinyinTouchCorrector {
 
         // 基于 356 次实测触控样本标定的单键虚拟中心偏置（60% 阻尼、上限 ±5.5pt），补偿右拇指左下偏与高频键习惯偏移
         let keyBias: [String: (dx: CGFloat, dy: CGFloat)] = [
-            "n": (-4.0, 4.8), "m": (-4.8, 2.4), "h": (-1.0, 4.7), "u": (-1.6, 4.7),
-            "g": (-2.4, 4.8), "y": (-1.9, 5.5), "o": (-1.0, 3.4), "i": (-1.1, 2.3),
-            "j": (-1.1, 3.7), "k": (-1.7, 1.2), "p": (-1.0, 3.0),
-            "d": (1.9, 2.8),  "e": (1.3, 1.8),  "f": (0.8, 2.9),
-            "z": (3.0, -2.2), "l": (1.7, -2.0), "a": (0.0, 0.5),  "s": (1.3, -0.4)
+            "n": (-3.6, 4.8), "m": (-3.8, 2.4), "h": (-1.0, 4.7), "u": (-1.6, 4.7),
+            "g": (-2.4, 4.8), "y": (-1.9, 5.5), "o": (-0.8, 3.4), "i": (-1.0, 2.3),
+            "j": (-1.1, 3.7), "k": (-1.5, 1.2), "p": (-0.6, 3.0),
+            "d": (1.6, 2.8),  "e": (1.1, 1.8),  "f": (0.8, 2.9),
+            "z": (2.0, -2.2), "l": (1.0, -2.0), "a": (0.0, 0.5),  "s": (1.0, -0.4)
         ]
 
         var directKey: String? = nil
@@ -1586,7 +1587,7 @@ private final class CandidateBarView: UIView {
         let h = bounds.height
         let rightReserved: CGFloat = expandButton.isHidden ? 0 : arrowHitWidth
         clipContainer.frame = CGRect(x: 0, y: 0, width: max(0, bounds.width - rightReserved), height: h)
-        dividerView.frame = CGRect(x: bounds.width - arrowHitWidth, y: 12, width: 0.5, height: max(0, h - 24))
+        dividerView.frame = CGRect(x: bounds.width - arrowHitWidth, y: 10, width: 0.5, height: max(0, h - 20))
         expandButton.frame = CGRect(x: bounds.width - arrowHitWidth, y: 0, width: arrowHitWidth, height: h)
 
         var x: CGFloat = 6
@@ -1594,7 +1595,7 @@ private final class CandidateBarView: UIView {
             let btn = buttonPool[idx]
             let textW = measuredWidth(for: btn.title(for: .normal) ?? "")
             let isPill = (idx == 0 && highlightFirstPill)
-            let btnH: CGFloat = isPill ? min(h - 8, 38) : min(h - 4, 42)
+            let btnH: CGFloat = isPill ? min(h - 6, 36) : min(h - 4, 40)
             let btnW: CGFloat = isPill ? max(38, textW + 14) : max(32, textW + 14)
             btn.frame = CGRect(x: x, y: (h - btnH) * 0.5, width: btnW, height: btnH)
             x += btnW
@@ -2278,7 +2279,15 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var trackpadAccY: CGFloat = 0
 
     // 触控视觉追踪
-    private var highlightedTouches: [ObjectIdentifier: KeyCapView] = [:]
+    private struct ActiveLetterTouch {
+        var cap: KeyCapView
+        var hit: PinyinTouchCorrector.HitResult
+        let startKey: String
+        let startPoint: CGPoint
+        let startTime: CFTimeInterval
+        var didGlideToOtherKey: Bool
+    }
+    private var activeLetterTouches: [ObjectIdentifier: ActiveLetterTouch] = [:]
     private var cachedLetterFrames: [String: CGRect] = [:]
     private var cachedLetterUnionRect: CGRect = .null
 
@@ -2385,8 +2394,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         isTrackpadMode = false
-        for (_, cap) in highlightedTouches { cap.updateAppearance(highlighted: false) }
-        highlightedTouches.removeAll()
+        clearAllActiveLetterTouchesWithoutCommit()
         lastSentMarkedPreedit = ""
         lastSentMarkedCaret = -1
         clearCommitUndoState(refreshBar: false)
@@ -2406,8 +2414,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         backspaceTimer = nil
         clearCommitUndoState(refreshBar: false)
         isTrackpadMode = false
-        for (_, cap) in highlightedTouches { cap.updateAppearance(highlighted: false) }
-        highlightedTouches.removeAll()
+        clearAllActiveLetterTouchesWithoutCommit()
 
         UserPhraseStore.shared.flushToDisk()
         TouchDiagnosticLogger.shared.flush()
@@ -2550,7 +2557,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     // MARK: - 高度、横屏自适应与单手模式
     private func setupKeyboardHeight() {
-        keyboardHeightConstraint = view.heightAnchor.constraint(equalToConstant: 274)
+        keyboardHeightConstraint = view.heightAnchor.constraint(equalToConstant: 272)
         keyboardHeightConstraint.priority = .required - 1
         keyboardHeightConstraint.isActive = true
     }
@@ -2560,15 +2567,15 @@ final class CustomKeyboardViewController: UIInputViewController {
         guard w > 0 else { return }
 
         let isLandscape = w > 500
-        let targetHeight: CGFloat = isLandscape ? 204 : 274
+        let targetHeight: CGFloat = isLandscape ? 204 : 272
         if abs(keyboardHeightConstraint.constant - targetHeight) > 0.5 {
             keyboardHeightConstraint.constant = targetHeight
         }
 
         let oneHand = (isLandscape || mode == .numpad) ? 0 : settings.oneHandedMode
         let margin = floor(w * 0.17)
-        let targetLeading: CGFloat = (oneHand == 2) ? margin : 4
-        let targetTrailing: CGFloat = (oneHand == 1) ? -margin : -4
+        let targetLeading: CGFloat = (oneHand == 2) ? margin : 6.5
+        let targetTrailing: CGFloat = (oneHand == 1) ? -margin : -6.5
 
         if abs(containerLeadingConstraint.constant - targetLeading) > 0.5 ||
            abs(containerTrailingConstraint.constant - targetTrailing) > 0.5 {
@@ -2786,7 +2793,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             topBar.topAnchor.constraint(equalTo: view.topAnchor),
             topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            topBar.heightAnchor.constraint(equalToConstant: 50),
+            topBar.heightAnchor.constraint(equalToConstant: 44),
 
             candidateBar.topAnchor.constraint(equalTo: topBar.topAnchor),
             candidateBar.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
@@ -2814,17 +2821,17 @@ final class CustomKeyboardViewController: UIInputViewController {
 
             undoClearBannerButton.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
             undoClearBannerButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            undoClearBannerButton.heightAnchor.constraint(equalToConstant: 36),
+            undoClearBannerButton.heightAnchor.constraint(equalToConstant: 32),
             undoClearBannerButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 200),
 
             undoCommitBannerButton.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 8),
             undoCommitBannerButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            undoCommitBannerButton.heightAnchor.constraint(equalToConstant: 34),
+            undoCommitBannerButton.heightAnchor.constraint(equalToConstant: 32),
             undoCommitBannerButton.widthAnchor.constraint(equalToConstant: 92),
 
             diagFullBannerButton.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
             diagFullBannerButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            diagFullBannerButton.heightAnchor.constraint(equalToConstant: 34),
+            diagFullBannerButton.heightAnchor.constraint(equalToConstant: 32),
             diagFullBannerButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 210),
 
             numpadTopBar.topAnchor.constraint(equalTo: topBar.topAnchor),
@@ -2878,7 +2885,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             deleteConfirmBar.topAnchor.constraint(equalTo: view.topAnchor),
             deleteConfirmBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             deleteConfirmBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            deleteConfirmBar.heightAnchor.constraint(equalToConstant: 50),
+            deleteConfirmBar.heightAnchor.constraint(equalToConstant: 44),
             deleteConfirmLabel.leadingAnchor.constraint(equalTo: deleteConfirmBar.leadingAnchor, constant: 16),
             deleteConfirmLabel.trailingAnchor.constraint(lessThanOrEqualTo: cancelBtn.leadingAnchor, constant: -10),
             deleteConfirmLabel.centerYAnchor.constraint(equalTo: deleteConfirmBar.centerYAnchor),
@@ -3083,14 +3090,14 @@ final class CustomKeyboardViewController: UIInputViewController {
         keyboardContainer.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(keyboardContainer)
 
-        containerLeadingConstraint = keyboardContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4)
-        containerTrailingConstraint = keyboardContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4)
+        containerLeadingConstraint = keyboardContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6.5)
+        containerTrailingConstraint = keyboardContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6.5)
 
         NSLayoutConstraint.activate([
-            keyboardContainer.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 6),
+            keyboardContainer.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 7),
             containerLeadingConstraint,
             containerTrailingConstraint,
-            keyboardContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -9)
+            keyboardContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -8)
         ])
 
         for panel in [pinyinPanel, numberPanel, symbolPanel, numpadPanel] {
@@ -3169,7 +3176,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         let h3 = pinyinRow3View.bounds.height, row3StartX = (totalW - (7 * keyW + 6 * gap)) * 0.5
         for (i, cap) in row3Caps.enumerated() { cap.frame = CGRect(x: row3StartX + CGFloat(i) * (keyW + gap), y: 0, width: keyW, height: h3) }
 
-        let sideBtnW = max(36, row3StartX - 10)
+        let sideBtnW = max(36, row3StartX - 14)
         shiftKeyButton.frame = CGRect(x: 0, y: 0, width: sideBtnW, height: h3)
         pinyinBackspaceBtn.frame = CGRect(x: totalW - sideBtnW, y: 0, width: sideBtnW, height: h3)
         rebuildCachedLetterFrames()
@@ -3596,6 +3603,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         switch gesture.state {
         case .began:
             TouchDiagnosticLogger.shared.markFunctionResolved("space")
+            clearAllActiveLetterTouchesWithoutCommit()
             isTrackpadMode = true; trackpadLastPoint = loc; trackpadAccX = 0; trackpadAccY = 0
             if settings.hapticLevel > 0 {
                 lightFeedback.impactOccurred()
@@ -3696,7 +3704,52 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
     }
 
-    // MARK: - 拼音区瞬时按下触发（Touch-Down Commit 极致跟手）
+    // MARK: - 拼音区触控状态机（苹果原生同款：抬指确认 + 双指 Rollover 滚动结算 + 滑移纠偏）
+    private func clearAllActiveLetterTouchesWithoutCommit() {
+        for (_, entry) in activeLetterTouches {
+            entry.cap.updateAppearance(highlighted: false)
+        }
+        activeLetterTouches.removeAll()
+    }
+
+    private func commitActiveLetterTouch(for id: ObjectIdentifier, reason: String) {
+        guard let entry = activeLetterTouches.removeValue(forKey: id) else { return }
+        entry.cap.updateAppearance(highlighted: false)
+
+        let hit = entry.hit
+        let hitType: String
+        let detail: String?
+        if entry.didGlideToOtherKey {
+            hitType = "GLIDE_COMMIT"
+            detail = "from=\(entry.startKey)|\(reason)"
+        } else {
+            hitType = hit.isDirect ? "DIRECT" : "EDGE_SNAP"
+            detail = (reason == "up") ? nil : reason
+        }
+        if TouchDiagnosticLogger.shared.logLetterHit(
+            type: hitType,
+            key: hit.primary,
+            fallback: hit.fallback,
+            dx: hit.dx,
+            dy: hit.dy,
+            dynamicOn: !isEnglishMode && settings.dynamicHitboxEnabled,
+            detail: detail
+        ) {
+            refreshTopBarState()
+        }
+        handleLetterInput(primary: hit.primary, fallback: hit.fallback)
+    }
+
+    private func flushAllActiveLetterTouches(reason: String) {
+        guard !activeLetterTouches.isEmpty else { return }
+        let orderedIDs = activeLetterTouches
+            .sorted { $0.value.startTime < $1.value.startTime }
+            .map { $0.key }
+        for id in orderedIDs {
+            commitActiveLetterTouch(for: id, reason: reason)
+        }
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
         guard mode == .pinyin, !isTrackpadMode, !isCandidatesExpanded,
@@ -3708,19 +3761,20 @@ final class CustomKeyboardViewController: UIInputViewController {
             let pt = touch.location(in: pinyinPanel)
             if let hit = resolveTouchInPinyinPanel(at: pt),
                let cap = letterKeyViews[hit.primary] {
-                let hitType = hit.isDirect ? "DIRECT" : "EDGE_SNAP"
-                _ = TouchDiagnosticLogger.shared.logLetterHit(
-                    type: hitType,
-                    key: hit.primary,
-                    fallback: hit.fallback,
-                    dx: hit.dx,
-                    dy: hit.dy,
-                    dynamicOn: !isEnglishMode && settings.dynamicHitboxEnabled
-                )
+                // 双指 Rollover 滚动结算：第二根手指按下瞬间，立即按先后顺序结算前一指，杜绝快打倒序与漏字
+                if !activeLetterTouches.isEmpty {
+                    flushAllActiveLetterTouches(reason: "rollover")
+                }
                 cap.updateAppearance(highlighted: true)
-                highlightedTouches[ObjectIdentifier(touch)] = cap
                 triggerFeedback(.regular)
-                handleLetterInput(primary: hit.primary, fallback: hit.fallback)
+                activeLetterTouches[ObjectIdentifier(touch)] = ActiveLetterTouch(
+                    cap: cap,
+                    hit: hit,
+                    startKey: hit.primary,
+                    startPoint: pt,
+                    startTime: CACurrentMediaTime(),
+                    didGlideToOtherKey: false
+                )
             } else if pinyinPanel.bounds.contains(pt),
                       !cachedLetterFrames.isEmpty {
                 // 记录落在拼音面板内但处于字母热区之外（死区/缝隙）的触控，排除功能按钮区域
@@ -3744,11 +3798,42 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
     }
 
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesMoved(touches, with: event)
+        guard mode == .pinyin, !isTrackpadMode, !activeLetterTouches.isEmpty else { return }
+
+        for touch in touches {
+            let id = ObjectIdentifier(touch)
+            guard var entry = activeLetterTouches[id] else { continue }
+            let pt = touch.location(in: pinyinPanel)
+
+            if let newHit = resolveTouchInPinyinPanel(at: pt),
+               let newCap = letterKeyViews[newHit.primary] {
+                if newHit.primary != entry.hit.primary {
+                    entry.cap.updateAppearance(highlighted: false)
+                    newCap.updateAppearance(highlighted: true)
+                    entry.cap = newCap
+                    entry.hit = newHit
+                    entry.didGlideToOtherKey = true
+                    activeLetterTouches[id] = entry
+                } else {
+                    entry.hit = newHit
+                    activeLetterTouches[id] = entry
+                }
+            } else if pt.y > pinyinRow3View.frame.maxY + 24 || !pinyinPanel.bounds.insetBy(dx: -24, dy: -24).contains(pt) {
+                // 手指大幅滑出字母区视为放弃本次按键
+                entry.cap.updateAppearance(highlighted: false)
+                activeLetterTouches.removeValue(forKey: id)
+            }
+        }
+    }
+
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
         for touch in touches {
-            if let cap = highlightedTouches.removeValue(forKey: ObjectIdentifier(touch)) {
-                cap.updateAppearance(highlighted: false)
+            let id = ObjectIdentifier(touch)
+            if activeLetterTouches[id] != nil {
+                commitActiveLetterTouch(for: id, reason: "up")
             }
         }
     }
@@ -3756,8 +3841,9 @@ final class CustomKeyboardViewController: UIInputViewController {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesCancelled(touches, with: event)
         for touch in touches {
-            if let cap = highlightedTouches.removeValue(forKey: ObjectIdentifier(touch)) {
-                cap.updateAppearance(highlighted: false)
+            let id = ObjectIdentifier(touch)
+            if let entry = activeLetterTouches.removeValue(forKey: id) {
+                entry.cap.updateAppearance(highlighted: false)
             }
         }
     }
@@ -3857,6 +3943,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     @objc private func handleShiftTap() {
         TouchDiagnosticLogger.shared.markFunctionResolved("shift")
+        flushAllActiveLetterTouches(reason: "fn_rollover")
         triggerFeedback(.modifier)
         if !isEnglishMode && (!currentPreedit.isEmpty || hasPendingRimeOps) {
             let gen = nextGeneration()
@@ -3899,6 +3986,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     @objc private func handleSpaceTap() {
         TouchDiagnosticLogger.shared.markFunctionResolved("space")
         guard !isTrackpadMode else { return }
+        flushAllActiveLetterTouches(reason: "fn_rollover")
         dismissPasteBannerIfNeeded()
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
@@ -3991,6 +4079,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     @objc private func handleReturnTap() {
         TouchDiagnosticLogger.shared.markFunctionResolved("ret")
+        flushAllActiveLetterTouches(reason: "fn_rollover")
         dismissPasteBannerIfNeeded()
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
@@ -4113,6 +4202,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     @objc private func handleBackspaceTap() {
         TouchDiagnosticLogger.shared.markFunctionResolved("bksp")
+        flushAllActiveLetterTouches(reason: "fn_rollover")
         _ = TouchDiagnosticLogger.shared.recordBackspaceTap()
         dismissPasteBannerIfNeeded()
         undoClearBannerButton.isHidden = true
