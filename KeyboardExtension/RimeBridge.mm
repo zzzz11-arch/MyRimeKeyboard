@@ -4,6 +4,7 @@
 @interface RimeBridge ()
 @property (nonatomic, assign) RimeSessionId sessionId;
 @property (nonatomic, assign) BOOL started;
+@property (nonatomic, assign) BOOL setupDone;
 @property (nonatomic, copy) NSString *savedSharedDir;
 @property (nonatomic, copy) NSString *savedUserDir;
 @end
@@ -32,20 +33,25 @@
     traits.user_data_dir = userDir.UTF8String;
     traits.distribution_name = "MyRimeKeyboard";
     traits.distribution_code_name = "MyRimeKeyboard";
-    traits.distribution_version = "1.1";
+    traits.distribution_version = "1.2";
     traits.app_name = "rime.ios.custom";
 
-    api->setup(&traits);
+    if (!self.setupDone) {
+        api->setup(&traits);
+        self.setupDone = YES;
+    }
     api->initialize(&traits);
     self.sessionId = api->create_session();
     self.started = YES;
 }
 
-- (void)redeployWithSchema:(NSString *)schemaId {
+/// 先彻底销毁旧会话并 finalize 释放全部词库/模型内存，再冷启加载目标方案，杜绝双方案并存触发 Jetsam OOM
+- (BOOL)redeployWithSchema:(NSString *)schemaId {
     RimeApi *api = rime_get_api();
-    if (!api || !self.savedSharedDir || !self.savedUserDir) { return; }
+    if (!api || !self.savedSharedDir || !self.savedUserDir) { return NO; }
 
     if (self.sessionId) {
+        api->clear_composition(self.sessionId);
         api->destroy_session(self.sessionId);
         self.sessionId = 0;
     }
@@ -59,15 +65,23 @@
     traits.user_data_dir = self.savedUserDir.UTF8String;
     traits.distribution_name = "MyRimeKeyboard";
     traits.distribution_code_name = "MyRimeKeyboard";
-    traits.distribution_version = "1.1";
+    traits.distribution_version = "1.2";
     traits.app_name = "rime.ios.custom";
 
     api->initialize(&traits);
     self.sessionId = api->create_session();
     self.started = YES;
-    if (schemaId.length > 0 && self.sessionId) {
-        api->select_schema(self.sessionId, schemaId.UTF8String);
+
+    if (!self.sessionId) { return NO; }
+    if (schemaId.length == 0) { return YES; }
+
+    BOOL ok = api->select_schema(self.sessionId, schemaId.UTF8String) ? YES : NO;
+    if (!ok && ![schemaId isEqualToString:@"rime_frost"]) {
+        // 目标方案缺失或加载失败时自动回退标准方案，防止键盘假死
+        api->select_schema(self.sessionId, "rime_frost");
+        return NO;
     }
+    return ok;
 }
 
 - (void)syncUserData {
