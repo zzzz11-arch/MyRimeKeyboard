@@ -18,9 +18,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)syncUserData;
 - (BOOL)selectSchema:(NSString *)schemaId;
 - (BOOL)processKey:(int32_t)keycode modifiers:(int32_t)modifiers;
-- (BOOL)moveCaretByOffset:(NSInteger)delta;
+- (void)movePinyinCaretBySteps:(NSInteger)steps;
 - (BOOL)selectCandidateAtIndex:(NSInteger)index;
-- (BOOL)deleteCandidateGlobal:(NSInteger)index;
 - (void)clearComposition;
 - (BOOL)isComposing;
 - (nullable NSString *)preeditText;
