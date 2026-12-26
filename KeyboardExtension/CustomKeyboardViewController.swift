@@ -1921,6 +1921,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var currentUserPhraseMatches: [String] = []
     private var currentDynamicShortcuts: [String] = []
     private var currentRimeCandidates: [String] = []
+    private var currentCorrectedCandidates: [String] = []
     private var currentEmojiMatches: [String] = []
     private var currentNextWordSuggestions: [String] = []
     private var displayCandidates: [String] = []
@@ -3376,33 +3377,45 @@ final class CustomKeyboardViewController: UIInputViewController {
             let wasEmpty = !self.rimeBridge.isComposing()
             _ = self.rimeBridge.processKey(Int32(ascii), modifiers: 0)
 
-            if adjacentOn, let rawNow = self.rimeBridge.rawInput(), !rawNow.isEmpty {
-                if let fix = PinyinTouchCorrector.matchImpossibleSuffix(rawInput: rawNow, skipFirstKey: skipFirst) {
+            guard self.isLatestGeneration(gen) else { return }
+            // 先抓取用户原始输入快照：无论是否触发纠错，输入框原码（如 vr / vx / yiu）永远不被篡改
+            let snap = self.rimeBridge.fetchSnapshot(limit)
+            var corrected: [String] = []
+
+            if adjacentOn, !snap.rawInput.isEmpty {
+                let rawNow = snap.rawInput
+                let caretAtEnd = (snap.caretPosition >= snap.preeditText.utf16.count)
+                let hasCJK: (String) -> Bool = { word in
+                    word.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+                }
+
+                // 1) 常见非法拼音后缀（如 yiu -> you / zehn -> zhen）：仅探测中文候选词，随即还原 Rime 原码
+                if caretAtEnd,
+                   let fix = PinyinTouchCorrector.matchImpossibleSuffix(rawInput: rawNow, skipFirstKey: skipFirst),
+                   rawNow.count >= fix.deleteCount {
+                    let originalSuffix = String(rawNow.suffix(fix.deleteCount))
                     for _ in 0..<fix.deleteCount { _ = self.rimeBridge.processKey(0xFF08, modifiers: 0) }
                     for scalar in fix.replacement.unicodeScalars { _ = self.rimeBridge.processKey(Int32(scalar.value), modifiers: 0) }
+                    let probed = self.rimeBridge.fetchCandidates(8).filter(hasCJK)
+                    for _ in 0..<fix.replacement.count { _ = self.rimeBridge.processKey(0xFF08, modifiers: 0) }
+                    for scalar in originalSuffix.unicodeScalars { _ = self.rimeBridge.processKey(Int32(scalar.value), modifiers: 0) }
+                    corrected = probed
                 }
-            }
-
-            guard self.isLatestGeneration(gen) else { return }
-            var snap = self.rimeBridge.fetchSnapshot(limit)
-
-            if adjacentOn, snap.candidates.isEmpty, !(wasEmpty && skipFirst), let altCode = altAscii {
-                _ = self.rimeBridge.processKey(0xFF08, modifiers: 0)
-                _ = self.rimeBridge.processKey(Int32(altCode), modifiers: 0)
-                let altSnap = self.rimeBridge.fetchSnapshot(limit)
-                if !altSnap.candidates.isEmpty {
-                    snap = altSnap
-                } else {
+                // 2) 无任何候选时的邻键探测：仅接受中文候选（避免 vr->vt/V2EX、vx->vc/VCD 英文误扰），并立即还原原键
+                else if caretAtEnd, snap.candidates.isEmpty, !(wasEmpty && skipFirst), let altCode = altAscii {
+                    _ = self.rimeBridge.processKey(0xFF08, modifiers: 0)
+                    _ = self.rimeBridge.processKey(Int32(altCode), modifiers: 0)
+                    let probed = self.rimeBridge.fetchCandidates(8).filter(hasCJK)
                     _ = self.rimeBridge.processKey(0xFF08, modifiers: 0)
                     _ = self.rimeBridge.processKey(Int32(ascii), modifiers: 0)
-                    snap = self.rimeBridge.fetchSnapshot(limit)
+                    corrected = probed
                 }
             }
 
             DispatchQueue.main.async {
                 guard self.isLatestGeneration(gen) else { return }
                 self.appliedGeneration = gen
-                self.applyRimeSnapshot(snap)
+                self.applyRimeSnapshot(snap, correctedCandidates: corrected)
             }
         }
     }
@@ -3755,7 +3768,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     // MARK: - 主线程应用 Rime 快照 + 自动记忆自造词 + 联想
-    private func applyRimeSnapshot(_ snap: RimeSnapshot) {
+    private func applyRimeSnapshot(_ snap: RimeSnapshot, correctedCandidates: [String] = []) {
         var committedWord: String? = nil
         let rawBeforeClear = activeCompositionRaw.isEmpty ? currentRawInput : activeCompositionRaw
 
@@ -3772,6 +3785,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         currentPreedit = snap.preeditText
         currentRawInput = snap.rawInput
         currentRimeCandidates = snap.candidates
+        currentCorrectedCandidates = correctedCandidates
 
         if !currentRawInput.isEmpty && (activeCompositionRaw.isEmpty || currentRawInput.count > activeCompositionRaw.count) {
             activeCompositionRaw = currentRawInput
@@ -3844,6 +3858,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
         for item in currentLexiconMatches where !blocked.contains(item) && seen.insert(item).inserted { base.append(item) }
         for item in currentUserPhraseMatches where !blocked.contains(item) && seen.insert(item).inserted { base.append(item) }
+        for item in currentCorrectedCandidates where !blocked.contains(item) && seen.insert(item).inserted { base.append(item) }
         for item in currentRimeCandidates where !blocked.contains(item) && seen.insert(item).inserted { base.append(item) }
 
         if !currentDynamicShortcuts.isEmpty {
@@ -3870,7 +3885,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         syncMarkedTextToHost("", caret: 0)
         currentPreedit = ""; currentRawInput = ""
         currentLexiconMatches = []; currentUserPhraseMatches = []; currentDynamicShortcuts = []
-        currentRimeCandidates = []; currentEmojiMatches = []; displayCandidates = []
+        currentRimeCandidates = []; currentCorrectedCandidates = []; currentEmojiMatches = []; displayCandidates = []
         activeCompositionRaw = ""; activeCompositionSpaced = ""; activeSelectionSteps = 0
         if isCandidatesExpanded { setExpandedCandidates(false) }
         refreshTopBarState()
@@ -3910,6 +3925,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         let selectedWord = displayCandidates[index]
         let isFrontOnly = currentLexiconMatches.contains(selectedWord)
             || currentUserPhraseMatches.contains(selectedWord)
+            || currentCorrectedCandidates.contains(selectedWord)
             || currentDynamicShortcuts.contains(selectedWord)
             || currentEmojiMatches.contains(selectedWord)
 
@@ -4222,7 +4238,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         fuzzySwitchControl = fuzzySw
         stack.addArrangedSubview(fuzzyRow)
         stack.addArrangedSubview(makeToggleRow("动态按键区（边缘合法拼音吸附）", isOn: settings.dynamicHitboxEnabled, action: #selector(toggleDynamic(_:))).row)
-        stack.addArrangedSubview(makeToggleRow("邻键与换位纠错（yiu/zehn）", isOn: settings.adjacentCorrectionEnabled, action: #selector(toggleAdjacent(_:))).row)
+        stack.addArrangedSubview(makeToggleRow("候选词纠错（不改原码，如 yiu/zehn）", isOn: settings.adjacentCorrectionEnabled, action: #selector(toggleAdjacent(_:))).row)
         stack.addArrangedSubview(makeToggleRow("首键不参与纠错", isOn: settings.skipFirstKeyCorrection, action: #selector(toggleSkipFirst(_:))).row)
         stack.addArrangedSubview(makeToggleRow("双击空格自动出句号", isOn: settings.doubleSpacePeriodEnabled, action: #selector(toggleDoubleSpacePeriod(_:))).row)
         stack.addArrangedSubview(makeToggleRow("中英/数字混排自动空格（盘古之白）", isOn: settings.panguSpacingEnabled, action: #selector(togglePangu(_:))).row)
