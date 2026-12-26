@@ -286,6 +286,21 @@ final class TouchDiagnosticLogger {
         return justBecameFull
     }
 
+    func logTouchCancel(key: String, dx: CGFloat, dy: CGFloat, holdMs: Int) -> Bool {
+        let extra = "holdMs=\(holdMs)"
+        lock.lock()
+        let justBecameFull = appendLocked(Record(
+            tMs: Int64(Date().timeIntervalSince1970 * 1000),
+            type: "TOUCH_CANCEL",
+            key: key,
+            dx: (Double(dx) * 10).rounded() / 10,
+            dy: (Double(dy) * 10).rounded() / 10,
+            extra: extra
+        ))
+        lock.unlock()
+        return justBecameFull
+    }
+
     func markFunctionDown(_ name: String) {
         lock.lock()
         pendingFuncDown[name] = CACurrentMediaTime()
@@ -385,7 +400,7 @@ final class TouchDiagnosticLogger {
 
         var lines: [String] = []
         lines.append("# MyRimeKeyboard Touch Diagnostic Report (\(snap.count)/\(maxEntries))")
-        lines.append("# Summary: DIRECT=\(typeCounts["DIRECT"] ?? 0) EDGE_SNAP=\(typeCounts["EDGE_SNAP"] ?? 0) GLIDE_COMMIT=\(typeCounts["GLIDE_COMMIT"] ?? 0) DEAD_ZONE=\(typeCounts["DEAD_ZONE"] ?? 0) FUNC_DROP=\(typeCounts["FUNC_DROP"] ?? 0) FAST_BKSP=\(typeCounts["FAST_BKSP"] ?? 0)")
+        lines.append("# Summary: DIRECT=\(typeCounts["DIRECT"] ?? 0) EDGE_SNAP=\(typeCounts["EDGE_SNAP"] ?? 0) GLIDE_COMMIT=\(typeCounts["GLIDE_COMMIT"] ?? 0) TOUCH_CANCEL=\(typeCounts["TOUCH_CANCEL"] ?? 0) DEAD_ZONE=\(typeCounts["DEAD_ZONE"] ?? 0) FUNC_DROP=\(typeCounts["FUNC_DROP"] ?? 0) FAST_BKSP=\(typeCounts["FAST_BKSP"] ?? 0)")
         lines.append("# Per-Key Avg Offset (key: avgDx, avgDy, hits, fastBksp):")
         for k in keyOffsets.keys.sorted() {
             let st = keyOffsets[k]!
@@ -1384,10 +1399,10 @@ final class AdaptiveKeyBiasStore {
     private var dirtyCount = 0
 
     private static let baseline: [String: (dx: Double, dy: Double)] = [
-        "n": (-3.6, 4.8), "m": (-3.8, 2.4), "h": (-1.0, 4.7), "u": (-1.6, 4.7),
+        "n": (-4.8, 4.5), "m": (-3.8, 2.4), "h": (-1.0, 4.7), "u": (-1.6, 4.7),
         "g": (-2.4, 4.8), "y": (-1.9, 5.5), "o": (-0.8, 3.4), "i": (-1.0, 2.3),
         "j": (-1.1, 3.7), "k": (-1.5, 1.2), "p": (-0.6, 3.0),
-        "d": (1.6, 2.8),  "e": (1.1, 1.8),  "f": (0.8, 2.9),
+        "d": (1.6, 2.8),  "e": (0.0, 2.0),  "f": (0.8, 2.9),
         "z": (2.0, -2.2), "l": (1.0, -2.0), "a": (0.0, 0.5),  "s": (1.0, -0.4)
     ]
 
@@ -1568,17 +1583,20 @@ final class PinyinTouchCorrector {
         // 按音节状态计算双层动态热区权重：
         // 1) continuingNext：能延续当前音节的合法字母（如 zhan -> g、q -> i/u），强加权 0.74
         // 2) newSyllableStarts：当当前片段已是完整音节时，允许开启下一音节的合法声母/韵母，温和加权 0.88
+        var activeFrag = ""
         var continuingNext: Set<Character> = []
         var newSyllableStarts: Set<Character> = []
         if dynamicHitboxEnabled && !currentPreedit.isEmpty {
-            let frag = activeSyllableFragment(from: currentPreedit)
-            if !frag.isEmpty {
-                continuingNext = prefixNextLetters[frag] ?? []
-                if validSyllables.contains(frag) {
+            activeFrag = activeSyllableFragment(from: currentPreedit)
+            if !activeFrag.isEmpty {
+                continuingNext = prefixNextLetters[activeFrag] ?? []
+                if validSyllables.contains(activeFrag) {
                     newSyllableStarts = validSyllableStarts
                 }
             }
         }
+        // 非法纯声母自重复防护（如 w 后绝不可能接 w，解除偏向合法韵母侧的硬锁死并施加距离惩罚）
+        let illegalRepeatInitial: String? = (activeFrag.count == 1 && !validSyllables.contains(activeFrag)) ? activeFrag : nil
 
         var directKey: String? = nil
         var bestKey: String? = nil
@@ -1595,8 +1613,9 @@ final class PinyinTouchCorrector {
             let dx = point.x - targetX
             let dy = point.y - targetY
 
-            // 仅当触点明确落入键帽核心区（内缩 5pt）才锁死直出，外圈 5pt 边缘带全面交由标定距离 + 音节状态权重判定
-            let coreHalfW = max(6.0, frame.width * 0.5 - 5.0)
+            let isIllegalSelfRepeat = (dynamicHitboxEnabled && letter == illegalRepeatInitial)
+            // 仅当触点明确落入键帽核心区（内缩 5pt）才锁死直出；若为非法声母自重复且已明显偏离中心（>6pt），解除硬锁死交由音节权重仲裁
+            let coreHalfW = isIllegalSelfRepeat ? min(6.0, max(4.0, frame.width * 0.5 - 5.0)) : max(6.0, frame.width * 0.5 - 5.0)
             let coreHalfH = max(6.0, frame.height * 0.5 - 5.0)
             if directKey == nil && abs(dx) <= coreHalfW && abs(dy) <= coreHalfH {
                 directKey = letter
@@ -1604,7 +1623,9 @@ final class PinyinTouchCorrector {
             let distSq = dx * dx + dy * dy
             var scoreSq = distSq
             if dynamicHitboxEnabled, let ch = letter.first {
-                if continuingNext.contains(ch) {
+                if isIllegalSelfRepeat {
+                    scoreSq *= 1.80
+                } else if continuingNext.contains(ch) {
                     scoreSq *= 0.74
                 } else if newSyllableStarts.contains(ch) {
                     scoreSq *= 0.88
@@ -1641,58 +1662,67 @@ final class PinyinTouchCorrector {
         )
     }
 
-    /// 通用音节表单步纠错：不篡改原码，优先命中高频后缀，其次对尾部非法片段执行「相邻换位 + QWERTY 邻键替换」匹配全部 410+ 标准音节
-    static func matchImpossibleSuffix(rawInput: String, skipFirstKey: Bool) -> (deleteCount: Int, replacement: String)? {
+    /// 按 Rime 分词后的「最后一个音节」做单步纠错：杜绝跨音节误切（haoqilaile/kanzhuye/zaida）与双字母简拼误伤（my/ky/ws）
+    static func matchImpossibleSuffix(rawInput: String, preeditText: String, skipFirstKey: Bool) -> (deleteCount: Int, replacement: String)? {
         let lower = rawInput.lowercased()
         guard lower.count >= 2 else { return nil }
 
-        // 1. 高频典型误拼快速通道
+        // 提取 Rime 分词后的最后一个纯字母片段（紧跟在最后一个空格/分词符之后）
+        var lastTokenRev = ""
+        for ch in preeditText.reversed() {
+            if ch == " " || ch == "'" || !ch.isASCII || !ch.isLetter {
+                if !lastTokenRev.isEmpty { break }
+                continue
+            }
+            lastTokenRev.append(Character(ch.lowercased()))
+        }
+        let lastToken = lastTokenRev.isEmpty ? lower : String(lastTokenRev.reversed())
+
+        // 1. 高频典型误拼快速通道（仅当尾部明确落在同一未合法音节内才触发）
         for rule in fastSuffixRules {
-            if lower.hasSuffix(rule.bad) {
+            if lower.hasSuffix(rule.bad) && lastToken.count >= 2 && (lastToken == rule.bad || !validSyllables.contains(lastToken)) {
                 if skipFirstKey && lower.count == rule.bad.count && rule.bad.first != rule.good.first { continue }
                 return (rule.bad.count, rule.good)
             }
         }
 
-        // 2. 通用音节表校验：检查尾部片段是否已经合法
-        let chars = Array(lower)
-        let maxLen = min(6, chars.count)
-        let tailStr = String(chars[(chars.count - min(4, chars.count))...])
-        if validSyllables.contains(tailStr) || prefixNextLetters[tailStr] != nil {
+        // 2. 若 Rime 切出的最后一个音节本身已是合法音节或合法前缀（如 le、l、ye、da、g），直接放行，严禁跨音节拆字
+        if validSyllables.contains(lastToken) || prefixNextLetters[lastToken] != nil {
             return nil
         }
 
-        // 仅当尾部 2~6 位无法构成合法音节或音节前缀时才探测单步纠错
-        for len in stride(from: maxLen, through: 2, by: -1) {
-            let startIdx = chars.count - len
-            let segChars = Array(chars[startIdx...])
-            let seg = String(segChars)
-            if validSyllables.contains(seg) || prefixNextLetters[seg] != nil {
-                return nil
-            }
+        // 3. 双字母简拼保护（如 my / ky / ws / hd / gr）：两个字母均是合法声母/起始字母时视为简拼，禁止改成单音节
+        let segChars = Array(lastToken)
+        if segChars.count == 2,
+           validSyllableStarts.contains(segChars[0]),
+           validSyllableStarts.contains(segChars[1]) {
+            return nil
+        }
 
-            // A) 相邻字符换位（如 zehn -> zhen, yoi -> you, tiqn 外的换位）
-            for i in 0..<(len - 1) {
-                if skipFirstKey && startIdx == 0 && i == 0 { continue }
-                var swapped = segChars
-                swapped.swapAt(i, i + 1)
-                let cand = String(swapped)
+        guard segChars.count >= 2, segChars.count <= 6, lower.hasSuffix(lastToken) else { return nil }
+        let isAtStart = (lower.count == segChars.count)
+
+        // A) 仅在当前非法单音节内做相邻字符换位（如 zehn -> zhen, yoi -> you）
+        for i in 0..<(segChars.count - 1) {
+            if skipFirstKey && isAtStart && i == 0 { continue }
+            var swapped = segChars
+            swapped.swapAt(i, i + 1)
+            let cand = String(swapped)
+            if validSyllables.contains(cand) {
+                return (segChars.count, cand)
+            }
+        }
+
+        // B) 仅在当前非法单音节内做 QWERTY 邻键替换（如 yobg -> yong, tiqn -> tian）
+        for i in stride(from: segChars.count - 1, through: 0, by: -1) {
+            if skipFirstKey && isAtStart && i == 0 { continue }
+            guard let neighbors = qwertyNeighbors[segChars[i]] else { continue }
+            for nb in neighbors {
+                var replaced = segChars
+                replaced[i] = nb
+                let cand = String(replaced)
                 if validSyllables.contains(cand) {
-                    return (len, cand)
-                }
-            }
-
-            // B) 单字符 QWERTY 邻键替换（如 yobg -> yong, xhang -> zhang, tiqn -> tian, shiu -> shou）
-            for i in stride(from: len - 1, through: 0, by: -1) {
-                if skipFirstKey && startIdx == 0 && i == 0 { continue }
-                guard let neighbors = qwertyNeighbors[segChars[i]] else { continue }
-                for nb in neighbors {
-                    var replaced = segChars
-                    replaced[i] = nb
-                    let cand = String(replaced)
-                    if validSyllables.contains(cand) {
-                        return (len, cand)
-                    }
+                    return (segChars.count, cand)
                 }
             }
         }
@@ -1764,8 +1794,11 @@ private final class CandidateBarView: UIView {
         super.init(frame: frame)
         backgroundColor = .clear
 
+        let hitLayerBg = UIColor(white: 0.0, alpha: 0.001)
+        backgroundColor = hitLayerBg
         clipContainer.clipsToBounds = true
-        clipContainer.backgroundColor = .clear
+        clipContainer.backgroundColor = hitLayerBg
+        contentView.backgroundColor = hitLayerBg
         addSubview(clipContainer)
         clipContainer.addSubview(contentView)
 
@@ -2164,7 +2197,7 @@ private final class ClipboardOverlayView: UIView {
 }
 
 // MARK: - 展开态候选词网格面板（5 列铺满 + 物理惯性滑行/回弹 + 长按删词）
-private final class ExpandedCandidateView: UIView {
+private final class ExpandedCandidateView: UIView, UIGestureRecognizerDelegate {
     var onSelectCandidate: ((Int) -> Void)?
     var onLongPressCandidate: ((Int) -> Void)?
     var onCollapse: (() -> Void)?
@@ -2198,7 +2231,7 @@ private final class ExpandedCandidateView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .clear
+        backgroundColor = UIColor(white: 0.0, alpha: 0.001)
         setupSubViews()
     }
 
@@ -2210,16 +2243,20 @@ private final class ExpandedCandidateView: UIView {
     }
 
     private func setupSubViews() {
+        let hitLayerBg = UIColor(white: 0.0, alpha: 0.001)
         gridClipView.clipsToBounds = true
-        gridClipView.backgroundColor = .clear
+        gridClipView.backgroundColor = hitLayerBg
+        gridContentView.backgroundColor = hitLayerBg
         addSubview(gridClipView)
         gridClipView.addSubview(gridContentView)
 
+        // 将纵向滚动手势提升至整个展开面板（含字间缝隙、末行空区及右侧标签空白区），仅避让底部首笔筛选栏
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handleVerticalPan(_:)))
         pan.cancelsTouchesInView = true
-        gridClipView.addGestureRecognizer(pan)
+        pan.delegate = self
+        addGestureRecognizer(pan)
 
-        rightTabBar.backgroundColor = .clear
+        rightTabBar.backgroundColor = hitLayerBg
         addSubview(rightTabBar)
         rightDivider.backgroundColor = UIColor.separator.withAlphaComponent(0.22)
         rightTabBar.addSubview(rightDivider)
@@ -2468,11 +2505,24 @@ private final class ExpandedCandidateView: UIView {
         }
     }
 
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer is UIPanGestureRecognizer {
+            let pt = gestureRecognizer.location(in: self)
+            // 底部首笔栏不拦截纵向滑动
+            if bottomBar.frame.contains(pt) { return false }
+        }
+        return true
+    }
+
     @objc private func tapAllTab() { singleCharOnly = false; selectedStroke = nil; refreshTabAndStrokeAppearance(); rebuildGrid() }
-    @objc private func tapSingleTab() { singleCharOnly = true; selectedStroke = nil; refreshTabAndStrokeAppearance(); rebuildGrid() }
+    @objc private func tapSingleTab() {
+        singleCharOnly = true; selectedStroke = nil; refreshTabAndStrokeAppearance(); rebuildGrid()
+        if filteredItems().count < 24 { onNeedMoreCandidates?() }
+    }
     @objc private func tapStroke(_ sender: UIButton) {
         if selectedStroke == sender.tag { selectedStroke = nil } else { selectedStroke = sender.tag; singleCharOnly = true }
         refreshTabAndStrokeAppearance(); rebuildGrid()
+        if filteredItems().count < 24 { onNeedMoreCandidates?() }
     }
     @objc private func tapGridCandidate(_ sender: UIButton) { onSelectCandidate?(sender.tag) }
     @objc private func longPressGridCandidate(_ gesture: UILongPressGestureRecognizer) {
@@ -2500,7 +2550,9 @@ private enum ShiftState {
 // MARK: - 边缘容错功能键（扩大 3~4pt 不可见命中区，填补底行/侧边键 6pt 缝隙并保留完整手势）
 private final class TolerantFunctionButton: UIButton {
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        return bounds.insetBy(dx: -3, dy: -4).contains(point)
+        // 顶部不外扩（0pt），防止底行空格键向上抢占第 3 行 n/b/v/m 的偏下触控；仅保留左右 3pt 与底边 4pt 容错
+        let expanded = CGRect(x: bounds.minX - 3, y: bounds.minY, width: bounds.width + 6, height: bounds.height + 4)
+        return expanded.contains(point)
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -2741,10 +2793,15 @@ final class CustomKeyboardViewController: UIInputViewController {
 
         view.isMultipleTouchEnabled = true
         keyboardContainer.isMultipleTouchEnabled = true
+        let letterHitBg = UIColor(white: 0.0, alpha: 0.001)
         pinyinPanel.isMultipleTouchEnabled = true
+        pinyinPanel.backgroundColor = letterHitBg
         pinyinRow1View.isMultipleTouchEnabled = true
+        pinyinRow1View.backgroundColor = letterHitBg
         pinyinRow2View.isMultipleTouchEnabled = true
+        pinyinRow2View.backgroundColor = letterHitBg
         pinyinRow3View.isMultipleTouchEnabled = true
+        pinyinRow3View.backgroundColor = letterHitBg
 
         setupKeyboardHeight()
         view.backgroundColor = .clear
@@ -3463,7 +3520,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     private func loadMoreExpandedCandidatesIfNeeded() {
         guard isCandidatesExpanded, !isFetchingMoreExpanded, expandedFetchLimit < 180 else { return }
-        guard currentRimeCandidates.count >= expandedFetchLimit else { return }
+        guard currentRimeCandidates.count >= max(1, expandedFetchLimit - 4) else { return }
         isFetchingMoreExpanded = true
         let nextLimit = min(180, expandedFetchLimit + 72)
         let gen = nextGeneration()
@@ -3949,6 +4006,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         switch gesture.state {
         case .began:
             TouchDiagnosticLogger.shared.markFunctionResolved("bksp")
+            clearAllActiveLetterTouchesWithoutCommit()
             dismissPasteBannerIfNeeded()
             clearCommitUndoState(refreshBar: false)
             backspaceStartPoint = loc
@@ -4184,7 +4242,12 @@ final class CustomKeyboardViewController: UIInputViewController {
 
         for touch in touches {
             let pt = touch.location(in: pinyinPanel)
-            if let hit = resolveTouchInPinyinPanel(at: pt),
+            // 先拼入尚未抬起的上一指字母再算热区，确保双指 Rollover 时新键实时享有 0.74 音节延续加权（如 we -> n, ya -> n）
+            let pendingPrefix: String = activeLetterTouches.isEmpty ? "" : activeLetterTouches
+                .sorted { $0.value.startTime < $1.value.startTime }
+                .map { $0.value.hit.primary }
+                .joined()
+            if let hit = resolveTouchInPinyinPanel(at: pt, pendingSuffix: pendingPrefix),
                let cap = letterKeyViews[hit.primary] {
                 // 双指 Rollover 滚动结算：第二根手指按下瞬间，立即按先后顺序结算前一指，杜绝快打倒序与漏字
                 if !activeLetterTouches.isEmpty {
@@ -4232,23 +4295,21 @@ final class CustomKeyboardViewController: UIInputViewController {
             guard var entry = activeLetterTouches[id] else { continue }
             let pt = touch.location(in: pinyinPanel)
 
-            if let newHit = resolveTouchInPinyinPanel(at: pt),
+            // 防抬指滚滑锁死：只有位移 >= 18pt 且明确进入新键核心区（isDirect）才允许改写键位，彻底根治 from=n->b 与 from=o->i 误改
+            let moveDx = pt.x - entry.startPoint.x
+            let moveDy = pt.y - entry.startPoint.y
+            let moveDistSq = moveDx * moveDx + moveDy * moveDy
+            if moveDistSq >= 18.0 * 18.0,
+               let newHit = resolveTouchInPinyinPanel(at: pt),
+               newHit.isDirect,
+               newHit.primary != entry.hit.primary,
                let newCap = letterKeyViews[newHit.primary] {
-                if newHit.primary != entry.hit.primary {
-                    entry.cap.updateAppearance(highlighted: false)
-                    newCap.updateAppearance(highlighted: true)
-                    entry.cap = newCap
-                    entry.hit = newHit
-                    entry.didGlideToOtherKey = true
-                    activeLetterTouches[id] = entry
-                } else {
-                    entry.hit = newHit
-                    activeLetterTouches[id] = entry
-                }
-            } else if pt.y > pinyinRow3View.frame.maxY + 24 || !pinyinPanel.bounds.insetBy(dx: -24, dy: -24).contains(pt) {
-                // 手指大幅滑出字母区视为放弃本次按键
                 entry.cap.updateAppearance(highlighted: false)
-                activeLetterTouches.removeValue(forKey: id)
+                newCap.updateAppearance(highlighted: true)
+                entry.cap = newCap
+                entry.hit = newHit
+                entry.didGlideToOtherKey = true
+                activeLetterTouches[id] = entry
             }
         }
     }
@@ -4265,20 +4326,31 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesCancelled(touches, with: event)
+        let now = CACurrentMediaTime()
         for touch in touches {
             let id = ObjectIdentifier(touch)
             if let entry = activeLetterTouches.removeValue(forKey: id) {
                 entry.cap.updateAppearance(highlighted: false)
+                let holdMs = Int((now - entry.startTime) * 1000)
+                if TouchDiagnosticLogger.shared.logTouchCancel(
+                    key: entry.hit.primary,
+                    dx: entry.hit.dx,
+                    dy: entry.hit.dy,
+                    holdMs: holdMs
+                ) {
+                    refreshTopBarState()
+                }
             }
         }
     }
 
-    private func resolveTouchInPinyinPanel(at point: CGPoint) -> PinyinTouchCorrector.HitResult? {
+    private func resolveTouchInPinyinPanel(at point: CGPoint, pendingSuffix: String = "") -> PinyinTouchCorrector.HitResult? {
         guard cachedLetterUnionRect.contains(point) else { return nil }
+        let effectivePreedit = isEnglishMode ? "" : (currentPreedit + pendingSuffix)
         return PinyinTouchCorrector.resolveKey(
             at: point,
             keyFrames: cachedLetterFrames,
-            currentPreedit: isEnglishMode ? "" : currentPreedit,
+            currentPreedit: effectivePreedit,
             dynamicHitboxEnabled: !isEnglishMode && settings.dynamicHitboxEnabled
         )
     }
@@ -4335,9 +4407,10 @@ final class CustomKeyboardViewController: UIInputViewController {
                     word.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
                 }
 
-                // 1) 常见非法拼音后缀（如 yiu -> you / zehn -> zhen）：仅探测中文候选词，随即还原 Rime 原码
-                if caretAtEnd,
-                   let fix = PinyinTouchCorrector.matchImpossibleSuffix(rawInput: rawNow, skipFirstKey: skipFirst),
+                // 1) 仅当 Rime 尚未给出正常中文候选、或尾音节明确非法时，按最后一个音节做单步纠错探测，随即还原 Rime 原码
+                let rimeHasCJK = snap.candidates.contains(where: hasCJK)
+                if caretAtEnd, !rimeHasCJK,
+                   let fix = PinyinTouchCorrector.matchImpossibleSuffix(rawInput: rawNow, preeditText: snap.preeditText, skipFirstKey: skipFirst),
                    rawNow.count >= fix.deleteCount {
                     let originalSuffix = String(rawNow.suffix(fix.deleteCount))
                     for _ in 0..<fix.deleteCount { _ = self.rimeBridge.processKey(0xFF08, modifiers: 0) }
@@ -4436,7 +4509,8 @@ final class CustomKeyboardViewController: UIInputViewController {
             guard let self = self else { return }
             if self.rimeBridge.isComposing() {
                 let rawKey = (self.rimeBridge.rawInput() ?? "").lowercased()
-                let userTop = (!self.isSecureField && !rawKey.isEmpty) ? UserPhraseStore.shared.matches(for: rawKey).first : nil
+                let blockedSet = BlockedPhraseStore.shared.blockedSet(for: rawKey)
+                let userTop = (!self.isSecureField && !rawKey.isEmpty) ? UserPhraseStore.shared.matches(for: rawKey).first(where: { !blockedSet.contains($0) }) : nil
                 if let customWord = userTop {
                     self.rimeBridge.clearComposition()
                     DispatchQueue.main.async {
@@ -4445,8 +4519,11 @@ final class CustomKeyboardViewController: UIInputViewController {
                         self.resetComposingStateOnMain()
                         let insertedCnt = self.insertTextWithPangu(customWord)
                         self.recordCommitUndo(committedText: customWord, insertedCount: insertedCnt, rawPinyin: rawKey)
-                        if !self.isSecureField && self.settings.nextWordPredictionEnabled {
-                            self.currentNextWordSuggestions = NextWordPredictor.shared.predictions(after: customWord)
+                        if !self.isSecureField {
+                            self.recordBigramTransitionIfNeeded(newWord: customWord)
+                            if self.settings.nextWordPredictionEnabled {
+                                self.currentNextWordSuggestions = NextWordPredictor.shared.predictions(after: customWord)
+                            }
                         }
                         self.refreshTopBarState()
                     }
@@ -4583,6 +4660,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     @objc private func handleBackspaceSwipeLeft(_ gesture: UISwipeGestureRecognizer) {
         guard gesture.state == .ended else { return }
         TouchDiagnosticLogger.shared.markFunctionResolved("bksp")
+        clearAllActiveLetterTouchesWithoutCommit()
         handleUndoCommitAction()
     }
 
@@ -4825,10 +4903,16 @@ final class CustomKeyboardViewController: UIInputViewController {
         base.reserveCapacity(currentLexiconMatches.count + currentUserPhraseMatches.count + currentRimeCandidates.count + 4)
 
         let isValidGlyph: (String) -> Bool = { GlyphRenderabilityFilter.shared.isRenderable($0) }
+        let rimeHasCJK = currentRimeCandidates.contains { $0.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) } }
         for item in currentLexiconMatches where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
         for item in currentUserPhraseMatches where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
-        for item in currentCorrectedCandidates where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
+        if !rimeHasCJK {
+            for item in currentCorrectedCandidates where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
+        }
         for item in currentRimeCandidates where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
+        if rimeHasCJK {
+            for item in currentCorrectedCandidates where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
+        }
 
         if !currentDynamicShortcuts.isEmpty {
             let toInsert = currentDynamicShortcuts.filter { seen.insert($0).inserted }
@@ -4893,11 +4977,12 @@ final class CustomKeyboardViewController: UIInputViewController {
         triggerFeedback()
 
         let selectedWord = displayCandidates[index]
-        let isFrontOnly = currentLexiconMatches.contains(selectedWord)
+        let inRimeList = currentRimeCandidates.contains(selectedWord)
+        let isFrontOnly = !inRimeList && (currentLexiconMatches.contains(selectedWord)
             || currentUserPhraseMatches.contains(selectedWord)
             || currentCorrectedCandidates.contains(selectedWord)
             || currentDynamicShortcuts.contains(selectedWord)
-            || currentEmojiMatches.contains(selectedWord)
+            || currentEmojiMatches.contains(selectedWord))
 
         if isFrontOnly {
             let rawKey = activeCompositionRaw.isEmpty ? currentRawInput : activeCompositionRaw
