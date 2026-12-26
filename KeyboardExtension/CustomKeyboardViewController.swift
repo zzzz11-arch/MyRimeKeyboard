@@ -863,7 +863,6 @@ final class UserPhraseStore {
             ?? NSTemporaryDirectory()
         let userDir = (docDir as NSString).appendingPathComponent("RimeUser")
         try? FileManager.default.createDirectory(atPath: userDir, withIntermediateDirectories: true, attributes: nil)
-        ensureRimeInstallationYaml(userDir: userDir)
         return (userDir as NSString).appendingPathComponent("custom_user_phrases.dict.yaml")
     }
 
@@ -2618,6 +2617,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             ?? NSTemporaryDirectory()
         let userDir = (docDir as NSString).appendingPathComponent("RimeUser")
         try? FileManager.default.createDirectory(atPath: userDir, withIntermediateDirectories: true, attributes: nil)
+        ensureRimeInstallationYaml(userDir: userDir)
 
         let schemaId = settings.fuzzyPinyinEnabled ? "rime_frost_fuzzy" : "rime_frost"
         rimeQueue.async { [weak self] in
