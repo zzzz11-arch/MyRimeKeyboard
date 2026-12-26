@@ -102,37 +102,28 @@
     return api->process_key(self.sessionId, keycode, modifiers) ? YES : NO;
 }
 
-/// 严格钳制在 [0, totalLen] 范围内移动拼音光标，禁止从末尾右滑绕回开头
-- (BOOL)moveCaretByOffset:(NSInteger)delta {
+/// 严格钳制在 [0, totalLen] 内的拼音光标移动，彻底禁止滑到末尾再右滑绕回开头
+- (void)movePinyinCaretBySteps:(NSInteger)steps {
     RimeApi *api = rime_get_api();
-    if (!api || !self.sessionId || delta == 0) { return NO; }
-    if (!api->get_input || !api->get_caret_pos || !api->set_caret_pos) { return NO; }
-
-    const char *raw = api->get_input(self.sessionId);
-    if (raw == NULL || raw[0] == '\0') { return NO; }
-
-    NSInteger totalLen = (NSInteger)strlen(raw);
-    NSInteger current = (NSInteger)api->get_caret_pos(self.sessionId);
-    NSInteger target = current + delta;
-    if (target < 0) { target = 0; }
-    if (target > totalLen) { target = totalLen; }
-    if (target == current) { return NO; }
-
-    api->set_caret_pos(self.sessionId, (size_t)target);
-    return YES;
+    if (!api || !self.sessionId || steps == 0) { return; }
+    if (api->get_input && api->get_caret_pos && api->set_caret_pos) {
+        const char *rawInput = api->get_input(self.sessionId);
+        if (rawInput == NULL) { return; }
+        NSInteger totalLen = (NSInteger)strlen(rawInput);
+        NSInteger cur = (NSInteger)api->get_caret_pos(self.sessionId);
+        NSInteger target = cur + steps;
+        if (target < 0) { target = 0; }
+        if (target > totalLen) { target = totalLen; }
+        if (target != cur) {
+            api->set_caret_pos(self.sessionId, (size_t)target);
+        }
+    }
 }
 
 - (BOOL)selectCandidateAtIndex:(NSInteger)index {
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId) { return NO; }
     return api->select_candidate_on_current_page(self.sessionId, (size_t)index) ? YES : NO;
-}
-
-/// 调用 librime 原生接口删除用户词典词条
-- (BOOL)deleteCandidateGlobal:(NSInteger)index {
-    RimeApi *api = rime_get_api();
-    if (!api || !self.sessionId || index < 0 || !api->delete_candidate) { return NO; }
-    return api->delete_candidate(self.sessionId, (size_t)index) ? YES : NO;
 }
 
 - (void)clearComposition {
@@ -255,13 +246,17 @@
         while (api->candidate_list_next(&iterator) && (NSInteger)list.count < limit) {
             if (iterator.candidate.text != NULL) {
                 NSString *text = [NSString stringWithUTF8String:iterator.candidate.text];
-                if (text) { [list addObject:text]; }
+                if (text) {
+                    [list addObject:text];
+                }
             }
         }
         api->candidate_list_end(&iterator);
     }
 
-    if (movedToEnd) { api->set_caret_pos(self.sessionId, savedCaret); }
+    if (movedToEnd) {
+        api->set_caret_pos(self.sessionId, savedCaret);
+    }
     return list;
 }
 
@@ -339,7 +334,9 @@
             while (api->candidate_list_next(&iterator) && (NSInteger)list.count < limit) {
                 if (iterator.candidate.text != NULL) {
                     NSString *text = [NSString stringWithUTF8String:iterator.candidate.text];
-                    if (text) { [list addObject:text]; }
+                    if (text) {
+                        [list addObject:text];
+                    }
                 }
             }
             api->candidate_list_end(&iterator);
@@ -347,7 +344,10 @@
         snap.candidates = list;
     }
 
-    if (movedToEnd) { api->set_caret_pos(self.sessionId, savedCaret); }
+    if (movedToEnd) {
+        api->set_caret_pos(self.sessionId, savedCaret);
+    }
+
     return snap;
 }
 @end
