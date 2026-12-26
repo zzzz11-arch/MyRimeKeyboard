@@ -20,6 +20,7 @@ final class KeyboardSettings {
         static let keySound = "com.custom.ime.keySoundEnabled"
         static let hapticLevel = "com.custom.ime.hapticLevel"
         static let oneHandedMode = "com.custom.ime.oneHandedMode"
+        static let lastDismissedPasteCount = "com.custom.ime.lastDismissedPasteCount"
     }
 
     var fuzzyPinyinEnabled: Bool {
@@ -75,6 +76,10 @@ final class KeyboardSettings {
     var oneHandedMode: Int {
         get { defaults.integer(forKey: Key.oneHandedMode) }
         set { defaults.set(newValue, forKey: Key.oneHandedMode) }
+    }
+    var lastDismissedPasteboardChangeCount: Int {
+        get { defaults.object(forKey: Key.lastDismissedPasteCount) as? Int ?? -1 }
+        set { defaults.set(newValue, forKey: Key.lastDismissedPasteCount) }
     }
 }
 
@@ -1414,7 +1419,9 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     private let rimeBridge = RimeBridge.shared()
     private let settings = KeyboardSettings.shared
-    private let rimeQueue = DispatchQueue(label: "com.custom.ime.rimeQueue", qos: .userInteractive)
+    // 进程级唯一串行队列，彻底杜绝新旧键盘实例并发访问 RimeBridge 单例
+    private static let sharedRimeQueue = DispatchQueue(label: "com.custom.ime.rimeQueue.shared", qos: .userInteractive)
+    private var rimeQueue: DispatchQueue { Self.sharedRimeQueue }
     private let genLock = NSLock()
     private var latestGeneration: UInt64 = 0
     private var appliedGeneration: UInt64 = 0
@@ -1462,7 +1469,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var lastSingleCommitTime: TimeInterval = 0
 
     private var systemLexiconMap: [String: [String]] = [:]
-    private var lastProcessedPasteboardChangeCount: Int = -1
+    private var pendingPasteboardChangeCount: Int = -1
     private var pendingPasteBannerText: String?
 
     // 删除键分段加速连删 + 上滑清空/下滑恢复 + 顶部撤销条
@@ -1567,6 +1574,13 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        // 重置跨输入框切换可能残留的交互态与 IPC 差量缓存
+        isTrackpadMode = false
+        for (_, cap) in highlightedTouches { cap.updateAppearance(highlighted: false) }
+        highlightedTouches.removeAll()
+        lastSentMarkedPreedit = ""
+        lastSentMarkedCaret = -1
+
         lightFeedback.prepare()
         mediumFeedback.prepare()
         adaptToInputTraitsIfNeeded(force: false)
@@ -1577,9 +1591,20 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        // 停止长按连删定时器与触摸高亮，防止残留状态影响下一个聊天框
+        backspaceTimer?.invalidate()
+        backspaceTimer = nil
+        isTrackpadMode = false
+        for (_, cap) in highlightedTouches { cap.updateAppearance(highlighted: false) }
+        highlightedTouches.removeAll()
+
+        // 仅轻量落盘自造词并清理未上屏拼音，严禁在此调用重型阻塞的 syncUserData()
         UserPhraseStore.shared.flushToDisk()
-        rimeQueue.async { [weak self] in self?.rimeBridge.syncUserData() }
+        rimeQueue.async { [weak self] in
+            self?.rimeBridge.clearComposition()
+        }
     }
+
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
@@ -3310,17 +3335,30 @@ final class CustomKeyboardViewController: UIInputViewController {
     // MARK: - 剪贴板单次采集
     private func checkPasteboardOnAppear() {
         guard hasFullAccess, !isSecureField else {
-            pendingPasteBannerText = nil; updatePasteBannerVisibility(); return
+            pendingPasteBannerText = nil
+            pendingPasteboardChangeCount = -1
+            updatePasteBannerVisibility()
+            return
         }
         let pb = UIPasteboard.general
         let count = pb.changeCount
-        if count != lastProcessedPasteboardChangeCount {
-            lastProcessedPasteboardChangeCount = count
+
+        if count == settings.lastDismissedPasteboardChangeCount {
+            pendingPasteBannerText = nil
+            pendingPasteboardChangeCount = -1
+            updatePasteBannerVisibility()
+            return
+        }
+
+        if count != pendingPasteboardChangeCount {
             if pb.hasStrings, let str = pb.string, !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 ClipboardStore.shared.add(str)
                 pendingPasteBannerText = str
+                pendingPasteboardChangeCount = count
             } else {
                 pendingPasteBannerText = nil
+                pendingPasteboardChangeCount = -1
+                settings.lastDismissedPasteboardChangeCount = count
             }
         }
         updatePasteBannerVisibility()
@@ -3339,9 +3377,16 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     private func dismissPasteBannerIfNeeded() {
         guard pendingPasteBannerText != nil else { return }
+        if pendingPasteboardChangeCount != -1 {
+            settings.lastDismissedPasteboardChangeCount = pendingPasteboardChangeCount
+        } else if hasFullAccess {
+            settings.lastDismissedPasteboardChangeCount = UIPasteboard.general.changeCount
+        }
         pendingPasteBannerText = nil
+        pendingPasteboardChangeCount = -1
         pasteBannerButton.isHidden = true
     }
+
 
     @objc private func handlePasteBannerTap() {
         guard let text = pendingPasteBannerText else { return }
@@ -3550,9 +3595,9 @@ final class CustomKeyboardViewController: UIInputViewController {
         let yaml = UserPhraseStore.shared.exportRimeDictText()
         if hasFullAccess {
             UIPasteboard.general.string = yaml
-            lastProcessedPasteboardChangeCount = UIPasteboard.general.changeCount
+            settings.lastDismissedPasteboardChangeCount = UIPasteboard.general.changeCount
             settingsStatusLabel.text = "已复制标准 Rime 词库到剪贴板，可直接粘贴至电脑"
-        } else {
+        }else {
             settingsStatusLabel.text = "已落盘至 RimeUser/custom_user_phrases.dict.yaml"
         }
     }
