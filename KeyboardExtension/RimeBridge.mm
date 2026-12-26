@@ -85,6 +85,15 @@
     }
     return result;
 }
+
+- (nullable NSString *)rawInput {
+    RimeApi *api = rime_get_api();
+    if (!api || !self.sessionId || !api->get_input) { return nil; }
+    const char *raw = api->get_input(self.sessionId);
+    if (raw == NULL) { return nil; }
+    return [NSString stringWithUTF8String:raw];
+}
+
 - (NSInteger)caretPosition {
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId) { return 0; }
@@ -136,6 +145,7 @@
     }
     return list;
 }
+
 - (NSArray<NSString *> *)fetchCandidates:(NSInteger)limit {
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId || limit <= 0) { return @[]; }
@@ -192,6 +202,7 @@
 - (RimeSnapshot *)fetchSnapshot:(NSInteger)limit {
     RimeSnapshot *snap = [[RimeSnapshot alloc] init];
     snap.preeditText = @"";
+    snap.rawInput = @"";
     snap.candidates = @[];
 
     RimeApi *api = rime_get_api();
@@ -225,14 +236,17 @@
 
     BOOL movedToEnd = NO;
     size_t savedCaret = 0;
-    if (snap.preeditText.length > 0 && api->get_input && api->get_caret_pos && api->set_caret_pos) {
+    if (api->get_input) {
         const char *rawInput = api->get_input(self.sessionId);
         if (rawInput != NULL) {
-            size_t totalLen = strlen(rawInput);
-            savedCaret = api->get_caret_pos(self.sessionId);
-            if (savedCaret < totalLen) {
-                api->set_caret_pos(self.sessionId, totalLen);
-                movedToEnd = YES;
+            snap.rawInput = [NSString stringWithUTF8String:rawInput] ?: @"";
+            if (snap.preeditText.length > 0 && api->get_caret_pos && api->set_caret_pos) {
+                size_t totalLen = strlen(rawInput);
+                savedCaret = api->get_caret_pos(self.sessionId);
+                if (savedCaret < totalLen) {
+                    api->set_caret_pos(self.sessionId, totalLen);
+                    movedToEnd = YES;
+                }
             }
         }
     }
