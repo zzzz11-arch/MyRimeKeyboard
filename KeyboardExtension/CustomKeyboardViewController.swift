@@ -192,15 +192,28 @@ enum VerificationCodeDetector {
     }
 }
 
-// MARK: - 文字大爆炸面板（逐字逐标点独立拆分 + 不透明防遮挡 + 仅复制选中文字）
-private final class BigBangOverlayView: UIView {
+// MARK: - 文字大爆炸面板（逐字/标点/空格独立拆分 + 滑动连选 + 防遮挡 + 仅复制/上屏选中内容）
+private final class BigBangOverlayView: UIView, UIGestureRecognizerDelegate {
     var onCopySelected: ((String) -> Void)?
     var onInsertSelected: ((String) -> Void)?
+    var onSelectionTick: (() -> Void)?
     var onClose: (() -> Void)?
 
     private var sourceText: String = ""
     private var tokens: [String] = []
     private var selectedIndices: Set<Int> = []
+
+    // 滑动连选状态
+    private var dragStartIndex: Int?
+    private var lastDragIndex: Int?
+    private var dragTargetSelected: Bool = true
+    private var preDragSelectedIndices: Set<Int> = []
+    private lazy var swipeSelectPan: UIPanGestureRecognizer = {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleSwipeSelect(_:)))
+        pan.delegate = self
+        pan.cancelsTouchesInView = true
+        return pan
+    }()
 
     private let headerBar = UIView()
     private let titleLabel = UILabel()
@@ -214,8 +227,8 @@ private final class BigBangOverlayView: UIView {
     private let footerBar = UIView()
     private let footerDivider = UIView()
     private let selectAllButton = UIButton(type: .system)
-    private let insertButton = UIButton(type: .system)
     private let copyButton = UIButton(type: .system)
+    private let insertButton = UIButton(type: .system)
 
     private static let panelBg = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.14, alpha: 1.0) : UIColor(white: 0.95, alpha: 1.0) }
     private static let unselectedBg = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.28, alpha: 1.0) : .white }
@@ -236,6 +249,7 @@ private final class BigBangOverlayView: UIView {
         scrollView.clipsToBounds = true
         scrollView.showsVerticalScrollIndicator = true
         scrollView.alwaysBounceVertical = true
+        scrollView.addGestureRecognizer(swipeSelectPan)
         addSubview(scrollView)
         scrollView.addSubview(chipsContainer)
 
@@ -249,7 +263,7 @@ private final class BigBangOverlayView: UIView {
         footerDivider.backgroundColor = UIColor.separator.withAlphaComponent(0.35)
         addSubview(footerDivider)
 
-        titleLabel.text = "文字大爆炸（点击选中字/标点）"
+        titleLabel.text = "文字大爆炸（点击或滑动选取）"
         titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
         titleLabel.textColor = .label
         titleLabel.lineBreakMode = .byTruncatingTail
@@ -265,15 +279,6 @@ private final class BigBangOverlayView: UIView {
         selectAllButton.addTarget(self, action: #selector(handleToggleSelectAll), for: .touchUpInside)
         footerBar.addSubview(selectAllButton)
 
-        insertButton.setTitle("直接上屏", for: .normal)
-        insertButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
-        insertButton.backgroundColor = Self.unselectedBg
-        insertButton.setTitleColor(.label, for: .normal)
-        insertButton.layer.cornerRadius = 8
-        insertButton.layer.cornerCurve = .continuous
-        insertButton.addTarget(self, action: #selector(handleInsertSelected), for: .touchUpInside)
-        footerBar.addSubview(insertButton)
-
         copyButton.setTitle("复制选中", for: .normal)
         copyButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
         copyButton.backgroundColor = .systemBlue
@@ -282,6 +287,15 @@ private final class BigBangOverlayView: UIView {
         copyButton.layer.cornerCurve = .continuous
         copyButton.addTarget(self, action: #selector(handleCopySelected), for: .touchUpInside)
         footerBar.addSubview(copyButton)
+
+        insertButton.setTitle("直接上屏", for: .normal)
+        insertButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+        insertButton.backgroundColor = Self.unselectedBg
+        insertButton.setTitleColor(.label, for: .normal)
+        insertButton.layer.cornerRadius = 8
+        insertButton.layer.cornerCurve = .continuous
+        insertButton.addTarget(self, action: #selector(handleInsertSelected), for: .touchUpInside)
+        footerBar.addSubview(insertButton)
     }
 
     func load(text: String) {
@@ -289,23 +303,36 @@ private final class BigBangOverlayView: UIView {
         tokenizeAndBuildChips()
     }
 
-    /// 所有汉字、字母、数字和标点符号全部拆成独立块（仅过滤纯空白与换行）
+    private func displayTitle(for token: String) -> String {
+        if token == " " || token == "\u{00A0}" || token == "\t" { return "␣" }
+        if token == "\n" { return "↵" }
+        return token
+    }
+
+    private func isWhitespaceToken(_ token: String) -> Bool {
+        return token == " " || token == "\u{00A0}" || token == "\t" || token == "\n"
+    }
+
+    /// 所有汉字、字母、数字、标点符号以及空格/换行全部拆成独立块
     private func tokenizeAndBuildChips() {
         selectedIndices.removeAll()
+        dragStartIndex = nil
+        lastDragIndex = nil
+        preDragSelectedIndices.removeAll()
         chipButtons.forEach { $0.removeFromSuperview() }
         chipButtons.removeAll()
 
         tokens = sourceText.compactMap { ch in
-            if ch.isWhitespace || ch.isNewline { return nil }
+            if ch == "\r" { return nil }
             return String(ch)
         }
 
         let font = UIFont.systemFont(ofSize: 17, weight: .regular)
         for (idx, charStr) in tokens.enumerated() {
             let btn = UIButton(type: .custom)
-            btn.setTitle(charStr, for: .normal)
+            btn.setTitle(displayTitle(for: charStr), for: .normal)
             btn.titleLabel?.font = font
-            btn.setTitleColor(.label, for: .normal)
+            btn.setTitleColor(isWhitespaceToken(charStr) ? .secondaryLabel : .label, for: .normal)
             btn.backgroundColor = Self.unselectedBg
             btn.layer.cornerRadius = 8
             btn.layer.cornerCurve = .continuous
@@ -343,58 +370,153 @@ private final class BigBangOverlayView: UIView {
     }
 
     private func refreshChipStyle(_ btn: UIButton, selected: Bool) {
+        let idx = btn.tag
+        let isSpace = (idx >= 0 && idx < tokens.count) ? isWhitespaceToken(tokens[idx]) : false
         btn.backgroundColor = selected ? Self.selectedBg : Self.unselectedBg
-        btn.setTitleColor(selected ? .white : .label, for: .normal)
+        btn.setTitleColor(selected ? .white : (isSpace ? .secondaryLabel : .label), for: .normal)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         let w = bounds.width, h = bounds.height
         guard w > 0, h > 0 else { return }
-        let headerH: CGFloat = 42
+
+        // 顶部下移 12pt，彻底避开 iOS 键盘顶部圆角边框遮挡
+        let topOffset: CGFloat = 12
+        let headerH: CGFloat = 38
         let footerH: CGFloat = 46
 
-        headerBar.frame = CGRect(x: 0, y: 0, width: w, height: headerH)
+        headerBar.frame = CGRect(x: 0, y: topOffset, width: w, height: headerH)
         closeButton.frame = CGRect(x: w - 64, y: 0, width: 56, height: headerH)
         titleLabel.frame = CGRect(x: 14, y: 0, width: max(0, w - 84), height: headerH)
-        headerDivider.frame = CGRect(x: 0, y: headerH - 0.5, width: w, height: 0.5)
+        headerDivider.frame = CGRect(x: 0, y: topOffset + headerH - 0.5, width: w, height: 0.5)
 
-        let bodyH = max(0, h - headerH - footerH)
-        scrollView.frame = CGRect(x: 0, y: headerH, width: w, height: bodyH)
+        let bodyY = topOffset + headerH
+        let bodyH = max(0, h - bodyY - footerH)
+        scrollView.frame = CGRect(x: 0, y: bodyY, width: w, height: bodyH)
 
         footerDivider.frame = CGRect(x: 0, y: h - footerH, width: w, height: 0.5)
         footerBar.frame = CGRect(x: 0, y: h - footerH, width: w, height: footerH)
 
+        // 底部按钮顺序：[全选] ... [复制选中] [直接上屏]
         selectAllButton.frame = CGRect(x: 10, y: 6, width: 76, height: footerH - 12)
         let actionW = min(114, max(84, (w - 112) * 0.48))
-        copyButton.frame = CGRect(x: w - actionW - 10, y: 6, width: actionW, height: footerH - 12)
-        insertButton.frame = CGRect(x: copyButton.frame.minX - actionW - 8, y: 6, width: actionW, height: footerH - 12)
+        insertButton.frame = CGRect(x: w - actionW - 10, y: 6, width: actionW, height: footerH - 12)
+        copyButton.frame = CGRect(x: insertButton.frame.minX - actionW - 8, y: 6, width: actionW, height: footerH - 12)
 
-        // 流式排布独立单字/标点块
-        let padding: CGFloat = 10
+        // 流式排布独立单字/标点/空格块
+        let paddingX: CGFloat = 10
+        let paddingTop: CGFloat = 12
+        let paddingBottom: CGFloat = 12
         let spacingX: CGFloat = 6
         let spacingY: CGFloat = 7
         let chipH: CGFloat = 34
-        let maxW = max(40, w - padding * 2)
+        let maxW = max(40, w - paddingX * 2)
         let font = UIFont.systemFont(ofSize: 17, weight: .regular)
 
-        var x = padding
-        var y = padding
+        var x = paddingX
+        var y = paddingTop
         for btn in chipButtons {
             let text = btn.title(for: .normal) ?? ""
             let textW = ceil((text as NSString).size(withAttributes: [.font: font]).width)
             let chipW = min(maxW, max(34, textW + 14))
-            if x + chipW > w - padding && x > padding {
-                x = padding
+            if x + chipW > w - paddingX && x > paddingX {
+                x = paddingX
                 y += chipH + spacingY
             }
             btn.frame = CGRect(x: x, y: y, width: chipW, height: chipH)
             x += chipW + spacingX
         }
 
-        let totalH = max(bodyH, y + chipH + padding)
+        let totalH = max(bodyH, y + chipH + paddingBottom)
         chipsContainer.frame = CGRect(x: 0, y: 0, width: w, height: totalH)
         scrollView.contentSize = CGSize(width: w, height: totalH)
+    }
+
+    // MARK: - 滑动连选命中与手势协调
+    private func chipIndex(at pointInChips: CGPoint, maxSnapDist: CGFloat = 14) -> Int? {
+        for btn in chipButtons {
+            if btn.frame.insetBy(dx: -3, dy: -3).contains(pointInChips) {
+                return btn.tag
+            }
+        }
+        var bestIdx: Int? = nil
+        var bestDistSq: CGFloat = maxSnapDist * maxSnapDist
+        for btn in chipButtons {
+            let clampedX = max(btn.frame.minX, min(pointInChips.x, btn.frame.maxX))
+            let clampedY = max(btn.frame.minY, min(pointInChips.y, btn.frame.maxY))
+            let dx = pointInChips.x - clampedX
+            let dy = pointInChips.y - clampedY
+            let distSq = dx * dx + dy * dy
+            if distSq <= bestDistSq {
+                bestDistSq = distSq
+                bestIdx = btn.tag
+            }
+        }
+        return bestIdx
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === swipeSelectPan else { return true }
+        let pt = swipeSelectPan.location(in: chipsContainer)
+        guard chipIndex(at: pt, maxSnapDist: 16) != nil else { return false }
+
+        // 内容未超出一屏时，任意方向滑动都直接触发连选
+        if scrollView.contentSize.height <= scrollView.bounds.height + 2 {
+            return true
+        }
+        // 内容超出一屏时，横向/斜向滑动触发连选，纯竖向滑动保留给滚动条
+        let vel = swipeSelectPan.velocity(in: scrollView)
+        return abs(vel.x) >= abs(vel.y) * 0.65
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        return false
+    }
+
+    @objc private func handleSwipeSelect(_ pan: UIPanGestureRecognizer) {
+        let pt = pan.location(in: chipsContainer)
+        switch pan.state {
+        case .began:
+            guard let startIdx = chipIndex(at: pt, maxSnapDist: 18) else { return }
+            dragStartIndex = startIdx
+            lastDragIndex = startIdx
+            preDragSelectedIndices = selectedIndices
+            dragTargetSelected = !selectedIndices.contains(startIdx)
+            applyDragSelection(to: startIdx)
+            onSelectionTick?()
+        case .changed:
+            guard let currIdx = chipIndex(at: pt, maxSnapDist: 22), currIdx != lastDragIndex else { return }
+            lastDragIndex = currIdx
+            applyDragSelection(to: currIdx)
+            onSelectionTick?()
+        case .ended, .cancelled, .failed:
+            dragStartIndex = nil
+            lastDragIndex = nil
+            preDragSelectedIndices.removeAll()
+        default:
+            break
+        }
+    }
+
+    private func applyDragSelection(to currentIndex: Int) {
+        guard let start = dragStartIndex else { return }
+        let low = min(start, currentIndex)
+        let high = max(start, currentIndex)
+        var next = preDragSelectedIndices
+        for i in low...high {
+            if dragTargetSelected {
+                next.insert(i)
+            } else {
+                next.remove(i)
+            }
+        }
+        let changed = selectedIndices.symmetricDifference(next)
+        selectedIndices = next
+        for i in changed where i >= 0 && i < chipButtons.count {
+            refreshChipStyle(chipButtons[i], selected: selectedIndices.contains(i))
+        }
+        updateFooterState()
     }
 
     @objc private func handleTapChip(_ sender: UIButton) {
@@ -1867,7 +1989,6 @@ final class CustomKeyboardViewController: UIInputViewController {
     private let deleteConfirmBar = UIView()
     private let deleteConfirmLabel = UILabel()
     private var pendingDeleteWord: String?
-    private var pendingDeleteRimeIndex: Int?
 
     private let pasteBannerButton = UIButton(type: .system)
     private let pastePreviewLabel = UILabel()
@@ -2389,7 +2510,6 @@ final class CustomKeyboardViewController: UIInputViewController {
             mediumFeedback.prepare()
         }
         pendingDeleteWord = word
-        pendingDeleteRimeIndex = currentRimeCandidates.firstIndex(of: word)
         deleteConfirmLabel.text = "删除词条「\(word)」？"
         deleteConfirmBar.isHidden = false
         view.bringSubviewToFront(deleteConfirmBar)
@@ -2397,47 +2517,28 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     @objc private func handleCancelDeletePhrase() {
         pendingDeleteWord = nil
-        pendingDeleteRimeIndex = nil
         deleteConfirmBar.isHidden = true
     }
 
     @objc private func handleConfirmDeletePhrase() {
         guard let word = pendingDeleteWord else { return }
-        let rimeIndex = pendingDeleteRimeIndex
         let rawKey = (currentRawInput.isEmpty ? (activeCompositionRaw.isEmpty ? currentPreedit : activeCompositionRaw) : currentRawInput)
         pendingDeleteWord = nil
-        pendingDeleteRimeIndex = nil
         deleteConfirmBar.isHidden = true
         triggerFeedback()
 
-        // 1. 清理 Swift 侧自造词记录，并写入本地屏蔽黑名单（彻底解决静态词典/英文混输如 you'd 删不掉的问题）
+        // 仅清理自造词并写入本地黑名单，不调用 librime delete_candidate，避免破坏原有词频记忆或触发候选词重排
+        // 剩余候选词（第 3、第 4...）将严格保持原排序自动顺位前移
         UserPhraseStore.shared.remove(pinyin: rawKey, word: word)
         BlockedPhraseStore.shared.block(pinyin: rawKey, word: word)
         if !activeCompositionRaw.isEmpty && activeCompositionRaw != rawKey {
             BlockedPhraseStore.shared.block(pinyin: activeCompositionRaw, word: word)
         }
 
-        // 2. 立即在前端刷新候选栏让该词瞬间消失
         rebuildDisplayCandidates()
         refreshTopBarState()
         if isCandidatesExpanded {
             expandedCandidateView.update(candidates: displayCandidates, resetFilter: false)
-        }
-
-        // 3. 若在 Rime 候选列表中，后台顺带清理 librime userdb 动态词频
-        if let rIdx = rimeIndex {
-            let gen = nextGeneration()
-            let limit = isCandidatesExpanded ? 120 : 12
-            rimeQueue.async { [weak self] in
-                guard let self = self else { return }
-                _ = self.rimeBridge.deleteCandidateGlobal(rIdx)
-                let snap = self.rimeBridge.fetchSnapshot(limit)
-                DispatchQueue.main.async {
-                    guard self.isLatestGeneration(gen) else { return }
-                    self.appliedGeneration = gen
-                    self.applyRimeSnapshot(snap)
-                }
-            }
         }
     }
 
@@ -2519,6 +2620,11 @@ final class CustomKeyboardViewController: UIInputViewController {
             self.textDocumentProxy.insertText(selectedText)
             self.dismissPasteBannerIfNeeded()
             self.setBigBangVisible(false)
+        }
+        bigBangOverlay.onSelectionTick = { [weak self] in
+            guard let self = self, self.settings.hapticLevel > 0 else { return }
+            self.selectionFeedback.selectionChanged()
+            self.selectionFeedback.prepare()
         }
         bigBangOverlay.onClose = { [weak self] in
             self?.setBigBangVisible(false)
@@ -3097,7 +3203,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     private func moveCursorHorizontally(steps: Int) {
         guard steps != 0 else { return }
         let gen = nextGeneration()
-        let limit = isCandidatesExpanded ? 120 : 12
+        let limit = isCandidatesExpanded ? 120 : 18
         rimeQueue.async { [weak self] in
             guard let self = self else { return }
             if self.rimeBridge.isComposing() {
@@ -3230,7 +3336,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         let altAscii = fallback?.unicodeScalars.first?.value
         let adjacentOn = settings.adjacentCorrectionEnabled
         let skipFirst = settings.skipFirstKeyCorrection
-        let limit = isCandidatesExpanded ? 120 : 12
+        let limit = isCandidatesExpanded ? 120 : 18
         let gen = nextGeneration()
 
         rimeQueue.async { [weak self] in
@@ -3273,7 +3379,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         triggerFeedback()
         if !isEnglishMode && (!currentPreedit.isEmpty || hasPendingRimeOps) {
             let gen = nextGeneration()
-            let limit = isCandidatesExpanded ? 120 : 12
+            let limit = isCandidatesExpanded ? 120 : 18
             rimeQueue.async { [weak self] in
                 guard let self = self else { return }
                 if self.rimeBridge.isComposing() {
@@ -3330,7 +3436,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
 
         let gen = nextGeneration()
-        let limit = isCandidatesExpanded ? 120 : 12
+        let limit = isCandidatesExpanded ? 120 : 18
         rimeQueue.async { [weak self] in
             guard let self = self else { return }
             if self.rimeBridge.isComposing() {
@@ -3354,7 +3460,7 @@ final class CustomKeyboardViewController: UIInputViewController {
                     let blocked = BlockedPhraseStore.shared.blockedSet(for: rawKey)
                     var targetIdx = 0
                     if !blocked.isEmpty {
-                        let cands = self.rimeBridge.fetchCandidates(12)
+                        let cands = self.rimeBridge.fetchCandidates(18)
                         if let validIdx = cands.firstIndex(where: { !blocked.contains($0) }) {
                             targetIdx = validIdx
                         }
@@ -3465,7 +3571,7 @@ final class CustomKeyboardViewController: UIInputViewController {
                     let delCount = max(undo.committedText.count, undo.insertedCount)
                     for _ in 0..<delCount { textDocumentProxy.deleteBackward() }
                     let gen = nextGeneration()
-                    let limit = isCandidatesExpanded ? 120 : 12
+                    let limit = isCandidatesExpanded ? 120 : 18
                     let cleanedRaw = undo.rawPinyin.replacingOccurrences(of: " ", with: "")
                     rimeQueue.async { [weak self] in
                         guard let self = self else { return }
@@ -3494,7 +3600,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
 
         let gen = nextGeneration()
-        let limit = isCandidatesExpanded ? 120 : 12
+        let limit = isCandidatesExpanded ? 120 : 18
         rimeQueue.async { [weak self] in
             guard let self = self else { return }
             if self.rimeBridge.isComposing() {
@@ -3757,7 +3863,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
         let rimeIndex = currentRimeCandidates.firstIndex(of: selectedWord) ?? 0
         let gen = nextGeneration()
-        let limit = isCandidatesExpanded ? 120 : 12
+        let limit = isCandidatesExpanded ? 120 : 18
 
         rimeQueue.async { [weak self] in
             guard let self = self else { return }
