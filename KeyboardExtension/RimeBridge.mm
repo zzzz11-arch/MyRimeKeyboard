@@ -4,6 +4,8 @@
 @interface RimeBridge ()
 @property (nonatomic, assign) RimeSessionId sessionId;
 @property (nonatomic, assign) BOOL started;
+@property (nonatomic, copy) NSString *savedSharedDir;
+@property (nonatomic, copy) NSString *savedUserDir;
 @end
 
 @implementation RimeBridge
@@ -22,18 +24,58 @@
     RimeApi *api = rime_get_api();
     if (!api) { return; }
 
+    self.savedSharedDir = sharedDir;
+    self.savedUserDir = userDir;
+
     RIME_STRUCT(RimeTraits, traits);
     traits.shared_data_dir = sharedDir.UTF8String;
     traits.user_data_dir = userDir.UTF8String;
     traits.distribution_name = "MyRimeKeyboard";
     traits.distribution_code_name = "MyRimeKeyboard";
-    traits.distribution_version = "1.0";
+    traits.distribution_version = "1.1";
     traits.app_name = "rime.ios.custom";
 
     api->setup(&traits);
     api->initialize(&traits);
     self.sessionId = api->create_session();
     self.started = YES;
+}
+
+- (void)redeployWithSchema:(NSString *)schemaId {
+    RimeApi *api = rime_get_api();
+    if (!api || !self.savedSharedDir || !self.savedUserDir) { return; }
+
+    if (self.sessionId) {
+        api->destroy_session(self.sessionId);
+        self.sessionId = 0;
+    }
+    if (self.started) {
+        api->finalize();
+        self.started = NO;
+    }
+
+    RIME_STRUCT(RimeTraits, traits);
+    traits.shared_data_dir = self.savedSharedDir.UTF8String;
+    traits.user_data_dir = self.savedUserDir.UTF8String;
+    traits.distribution_name = "MyRimeKeyboard";
+    traits.distribution_code_name = "MyRimeKeyboard";
+    traits.distribution_version = "1.1";
+    traits.app_name = "rime.ios.custom";
+
+    api->initialize(&traits);
+    self.sessionId = api->create_session();
+    self.started = YES;
+    if (schemaId.length > 0 && self.sessionId) {
+        api->select_schema(self.sessionId, schemaId.UTF8String);
+    }
+}
+
+- (void)syncUserData {
+    RimeApi *api = rime_get_api();
+    if (!api || !self.started) { return; }
+    if (api->sync_user_data) {
+        api->sync_user_data();
+    }
 }
 
 - (BOOL)selectSchema:(NSString *)schemaId {
@@ -63,6 +105,10 @@
 - (BOOL)isComposing {
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId) { return NO; }
+    if (api->get_input) {
+        const char *raw = api->get_input(self.sessionId);
+        return (raw != NULL && raw[0] != '\0');
+    }
     RIME_STRUCT(RimeContext, context);
     BOOL composing = NO;
     if (api->get_context(self.sessionId, &context)) {
