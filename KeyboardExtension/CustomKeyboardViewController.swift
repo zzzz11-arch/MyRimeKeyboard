@@ -25,6 +25,7 @@ final class KeyboardSettings {
         static let cursorMoveSpeed = "com.custom.ime.cursorMoveSpeed"
         static let hapticLevel = "com.custom.ime.hapticLevel"
         static let oneHandedMode = "com.custom.ime.oneHandedMode"
+        static let hideLanguageKey = "com.custom.ime.hideLanguageKeyEnabled"
         static let lastDismissedPasteCount = "com.custom.ime.lastDismissedPasteCount"
     }
 
@@ -108,6 +109,10 @@ final class KeyboardSettings {
         get { defaults.integer(forKey: Key.oneHandedMode) }
         set { defaults.set(newValue, forKey: Key.oneHandedMode) }
     }
+    var hideLanguageKeyEnabled: Bool {
+        get { defaults.object(forKey: Key.hideLanguageKey) as? Bool ?? false }
+        set { defaults.set(newValue, forKey: Key.hideLanguageKey) }
+    }
     var lastDismissedPasteboardChangeCount: Int {
         get { defaults.object(forKey: Key.lastDismissedPasteCount) as? Int ?? -1 }
         set { defaults.set(newValue, forKey: Key.lastDismissedPasteCount) }
@@ -176,10 +181,10 @@ final class GlyphRenderabilityFilter {
     }
 }
 
-// MARK: - 纯观测触控诊断日志（200 条满额提醒 + 一键导出 + 清空重测，不记录中文内容）
+// MARK: - 纯观测触控诊断日志（1000 条满额提醒 + 一键导出 + 清空重测，不记录中文内容）
 final class TouchDiagnosticLogger {
     static let shared = TouchDiagnosticLogger()
-    let maxEntries = 200
+    let maxEntries = 1000
 
     struct Record: Codable {
         let tMs: Int64
@@ -1328,6 +1333,15 @@ final class PinyinTouchCorrector {
         }
         let preferredNext: Set<Character> = lastLetter.flatMap { validNextLetters[$0] } ?? []
 
+        // 基于 356 次实测触控样本标定的单键虚拟中心偏置（60% 阻尼、上限 ±5.5pt），补偿右拇指左下偏与高频键习惯偏移
+        let keyBias: [String: (dx: CGFloat, dy: CGFloat)] = [
+            "n": (-4.0, 4.8), "m": (-4.8, 2.4), "h": (-1.0, 4.7), "u": (-1.6, 4.7),
+            "g": (-2.4, 4.8), "y": (-1.9, 5.5), "o": (-1.0, 3.4), "i": (-1.1, 2.3),
+            "j": (-1.1, 3.7), "k": (-1.7, 1.2), "p": (-1.0, 3.0),
+            "d": (1.9, 2.8),  "e": (1.3, 1.8),  "f": (0.8, 2.9),
+            "z": (3.0, -2.2), "l": (1.7, -2.0), "a": (0.0, 0.5),  "s": (1.3, -0.4)
+        ]
+
         var directKey: String? = nil
         var bestKey: String? = nil
         var bestScoreSq: CGFloat = .greatestFiniteMagnitude
@@ -1337,11 +1351,18 @@ final class PinyinTouchCorrector {
 
         for (letter, frame) in keyFrames {
             sampleWidth = frame.width
-            if directKey == nil && frame.insetBy(dx: 2, dy: 2).contains(point) {
+            let bias = keyBias[letter] ?? (0.0, 1.0)
+            let targetX = frame.midX + bias.dx
+            let targetY = frame.midY + bias.dy
+            let dx = point.x - targetX
+            let dy = point.y - targetY
+
+            // 仅当触点明确落入键帽核心区（内缩 5pt）才锁死直出，外圈 5pt 边缘带全面交由标定距离 + 动态合法拼音加权判定
+            let coreHalfW = max(6.0, frame.width * 0.5 - 5.0)
+            let coreHalfH = max(6.0, frame.height * 0.5 - 5.0)
+            if directKey == nil && abs(dx) <= coreHalfW && abs(dy) <= coreHalfH {
                 directKey = letter
             }
-            let dx = point.x - frame.midX
-            let dy = point.y - frame.midY
             let distSq = dx * dx + dy * dy
             var scoreSq = distSq
             if dynamicHitboxEnabled, let ch = letter.first, preferredNext.contains(ch) {
@@ -2306,6 +2327,8 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var shiftKeyButton: UIButton!
     private var returnKeyButtons: [UIButton] = []
     private var langToggleButtons: [UIButton] = []
+    private var leftBottomNormalConstraints: [NSLayoutConstraint] = []
+    private var leftBottomExpandedConstraints: [NSLayoutConstraint] = []
     private var spaceBadgeLabels: [UILabel] = []
 
     private var row1Caps: [KeyCapView] = []
@@ -2716,8 +2739,8 @@ final class CustomKeyboardViewController: UIInputViewController {
         undoCommitBannerButton.addTarget(self, action: #selector(handleUndoCommitAction), for: .touchUpInside)
         topBar.addSubview(undoCommitBannerButton)
 
-        // 触控诊断日志满 200 条提醒胶囊（空闲态显示，轻点直接复制导出）
-        diagFullBannerButton.setTitle("触控日志已满 200 条 · 轻点导出", for: .normal)
+        // 触控诊断日志满 1000 条提醒胶囊（空闲态显示，轻点直接复制导出）
+        diagFullBannerButton.setTitle("触控日志已满 1000 条 · 轻点导出", for: .normal)
         diagFullBannerButton.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .medium)
         diagFullBannerButton.setTitleColor(.systemOrange, for: .normal)
         diagFullBannerButton.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1.0, alpha: 0.14) : UIColor(white: 1.0, alpha: 0.94) }
@@ -3162,7 +3185,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             unionRect = unionRect.union(rect)
         }
         cachedLetterFrames = frames
-        cachedLetterUnionRect = unionRect.insetBy(dx: -12, dy: -10)
+        cachedLetterUnionRect = CGRect(x: unionRect.minX - 18, y: unionRect.minY - 12, width: unionRect.width + 36, height: unionRect.height + 26)
     }
 
     private func buildNumpadPanel() {
@@ -3359,7 +3382,16 @@ final class CustomKeyboardViewController: UIInputViewController {
         returnKeyButtons.append(retBtn)
 
         row.addArrangedSubview(leftBtn); row.addArrangedSubview(langBtn); row.addArrangedSubview(spaceBtn); row.addArrangedSubview(retBtn)
-        leftBtn.widthAnchor.constraint(equalTo: row.widthAnchor, multiplier: 0.125).isActive = true
+        let normalLeftW = leftBtn.widthAnchor.constraint(equalTo: row.widthAnchor, multiplier: 0.125)
+        let expandedLeftW = leftBtn.widthAnchor.constraint(equalTo: row.widthAnchor, multiplier: 0.24, constant: 6)
+        leftBottomNormalConstraints.append(normalLeftW)
+        leftBottomExpandedConstraints.append(expandedLeftW)
+        if settings.hideLanguageKeyEnabled {
+            langBtn.isHidden = true
+            expandedLeftW.isActive = true
+        } else {
+            normalLeftW.isActive = true
+        }
         langBtn.widthAnchor.constraint(equalTo: row.widthAnchor, multiplier: 0.115).isActive = true
         retBtn.widthAnchor.constraint(equalTo: row.widthAnchor, multiplier: 0.24).isActive = true
         return row
@@ -3464,6 +3496,19 @@ final class CustomKeyboardViewController: UIInputViewController {
         let badgeText = isEnglishMode ? "EN" : "ii."
         for lbl in spaceBadgeLabels { lbl.text = badgeText }
         refreshLetterKeyCase()
+    }
+
+    private func applyLanguageKeyVisibility() {
+        let hide = settings.hideLanguageKeyEnabled
+        for btn in langToggleButtons { btn.isHidden = hide }
+        if hide {
+            NSLayoutConstraint.deactivate(leftBottomNormalConstraints)
+            NSLayoutConstraint.activate(leftBottomExpandedConstraints)
+        } else {
+            NSLayoutConstraint.deactivate(leftBottomExpandedConstraints)
+            NSLayoutConstraint.activate(leftBottomNormalConstraints)
+        }
+        view.setNeedsLayout()
     }
 
     private func refreshLetterKeyCase() {
@@ -3681,7 +3726,7 @@ final class CustomKeyboardViewController: UIInputViewController {
                 // 记录落在拼音面板内但处于字母热区之外（死区/缝隙）的触控，排除功能按钮区域
                 let inShift = shiftKeyButton.convert(shiftKeyButton.bounds, to: pinyinPanel).contains(pt)
                 let inBksp = pinyinBackspaceBtn.convert(pinyinBackspaceBtn.bounds, to: pinyinPanel).contains(pt)
-                let inBottomRow = pt.y > pinyinRow3View.frame.maxY + 2
+                let inBottomRow = pt.y > pinyinRow3View.frame.maxY + 12
                 if !inShift && !inBksp && !inBottomRow {
                     var nearestKey = "?"
                     var bestDistSq: CGFloat = .greatestFiniteMagnitude
@@ -4684,6 +4729,9 @@ final class CustomKeyboardViewController: UIInputViewController {
         hapticRow.addArrangedSubview(hapticLbl); hapticRow.addArrangedSubview(hapticSeg)
         stack.addArrangedSubview(hapticRow)
 
+        // 隐藏底行中/英切换键（123 向右补位，空格位置不变）
+        stack.addArrangedSubview(makeToggleRow("隐藏底行「中/英」切换键", isOn: settings.hideLanguageKeyEnabled, action: #selector(toggleHideLanguageKey(_:))).row)
+
         // 单手模式分段选择
         let oneHandRow = UIStackView()
         oneHandRow.axis = .horizontal; oneHandRow.alignment = .center
@@ -4695,10 +4743,10 @@ final class CustomKeyboardViewController: UIInputViewController {
         oneHandRow.addArrangedSubview(oneHandLbl); oneHandRow.addArrangedSubview(seg)
         stack.addArrangedSubview(oneHandRow)
 
-        // 触控诊断日志（满 200 条提醒 + 一键复制导出 + 清空重测）
+        // 触控诊断日志（满 1000 条提醒 + 一键复制导出 + 清空重测）
         let diagRow = UIStackView()
         diagRow.axis = .horizontal; diagRow.spacing = 8; diagRow.distribution = .fillEqually
-        let expDiagBtn = makeSettingsActionButton("导出触控日志(0/200)", action: #selector(handleExportTouchLog))
+        let expDiagBtn = makeSettingsActionButton("导出触控日志(0/1000)", action: #selector(handleExportTouchLog))
         let clrDiagBtn = makeSettingsActionButton("清空日志", action: #selector(handleClearTouchLog))
         clrDiagBtn.setTitleColor(.systemRed, for: .normal)
         diagExportButton = expDiagBtn
@@ -4719,7 +4767,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         settingsStatusLabel.textColor = .secondaryLabel
         settingsStatusLabel.textAlignment = .center
         settingsStatusLabel.numberOfLines = 2
-        settingsStatusLabel.text = "长按「中/英」键呼出九宫格；长按候选词可删除词条"
+        settingsStatusLabel.text = "长按候选词可删除词条；数字输入框自动切换九宫格"
         stack.addArrangedSubview(settingsStatusLabel)
 
         NSLayoutConstraint.activate([
@@ -4826,6 +4874,13 @@ final class CustomKeyboardViewController: UIInputViewController {
     @objc private func toggleAutoCapEnglish(_ sender: UISwitch) { settings.autoCapEnglishEnabled = sender.isOn }
     @objc private func toggleEmoji(_ sender: UISwitch) { settings.emojiSuggestionEnabled = sender.isOn }
     @objc private func toggleNextWord(_ sender: UISwitch) { settings.nextWordPredictionEnabled = sender.isOn }
+    @objc private func toggleHideLanguageKey(_ sender: UISwitch) {
+        settings.hideLanguageKeyEnabled = sender.isOn
+        if sender.isOn && isEnglishMode && !isSecureField {
+            setEnglishMode(false, commitComposing: true)
+        }
+        applyLanguageKeyVisibility()
+    }
 
     @objc private func toggleUndoCommit(_ sender: UISwitch) {
         settings.undoCommitEnabled = sender.isOn
@@ -4874,9 +4929,9 @@ final class CustomKeyboardViewController: UIInputViewController {
         if hasFullAccess {
             UIPasteboard.general.string = report
             settings.lastDismissedPasteboardChangeCount = UIPasteboard.general.changeCount
-            diagFullBannerButton.setTitle("已复制 200 条日志 · 请在 123 清空重测", for: .normal)
+            diagFullBannerButton.setTitle("已复制 1000 条日志 · 请在 123 清空重测", for: .normal)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                self?.diagFullBannerButton.setTitle("触控日志已满 200 条 · 轻点导出", for: .normal)
+                self?.diagFullBannerButton.setTitle("触控日志已满 1000 条 · 轻点导出", for: .normal)
                 self?.refreshTopBarState()
             }
         } else {
@@ -4904,7 +4959,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         TouchDiagnosticLogger.shared.clearAll()
         refreshDiagButtonTitle()
         refreshTopBarState()
-        settingsStatusLabel.text = "触控诊断日志已清空 (0/200)，可重新开始采样"
+        settingsStatusLabel.text = "触控诊断日志已清空 (0/1000)，可重新开始采样"
     }
 
     /// 导出 librime 原生 syncUserData() 生成的 *.userdb.txt 快照（供 HostApp 存入 iCloud/文件实现电脑无损双向合并）
