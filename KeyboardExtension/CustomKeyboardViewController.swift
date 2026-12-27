@@ -3391,8 +3391,11 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var backspaceSnapshotAfter: String = ""
     private var lastClearedText: String?
 
-    // 空格键触控板
+    // 空格键触控板（方案五：底行全宽粗调音节 + 上滑进字母区锁定逐字母精调）
     private var isTrackpadMode = false
+    private var trackpadFineMode = false
+    private var trackpadStartPoint: CGPoint = .zero
+    private var trackpadBottomRowTopY: CGFloat = 0
     private var trackpadLastPoint: CGPoint = .zero
     private var trackpadAccX: CGFloat = 0
     private var trackpadAccY: CGFloat = 0
@@ -3523,7 +3526,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        isTrackpadMode = false
+        isTrackpadMode = false; trackpadFineMode = false
         clearAllActiveLetterTouchesWithoutCommit()
         lastSentMarkedPreedit = ""
         lastSentMarkedCaret = -1
@@ -3543,7 +3546,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         backspaceTimer?.invalidate()
         backspaceTimer = nil
         clearCommitUndoState(refreshBar: false)
-        isTrackpadMode = false
+        isTrackpadMode = false; trackpadFineMode = false
         clearAllActiveLetterTouchesWithoutCommit()
 
         UserPhraseStore.shared.flushToDisk()
@@ -4779,81 +4782,133 @@ final class CustomKeyboardViewController: UIInputViewController {
         refreshTopBarState()
     }
 
-    // MARK: - 空格键触控板（可调滑动速度 + 严禁右滑绕回拼音开头）
+    // MARK: - 空格键触控板（方案五：底行全宽 123~发送 整音节粗调 + 上滑进字母区锁定逐字母精调 + 防过冲/防绕回）
     @objc private func handleSpaceTrackpad(_ gesture: UILongPressGestureRecognizer) {
         let loc = gesture.location(in: view)
         switch gesture.state {
         case .began:
             TouchDiagnosticLogger.shared.markFunctionResolved("space")
             clearAllActiveLetterTouchesWithoutCommit()
-            isTrackpadMode = true; trackpadLastPoint = loc; trackpadAccX = 0; trackpadAccY = 0
+            isTrackpadMode = true
+            trackpadFineMode = false
+            trackpadStartPoint = loc
+            trackpadLastPoint = loc
+            trackpadAccX = 0
+            trackpadAccY = 0
+            // 锁定最底下一整行（含 123 / 中英 / 空格 / 发送）的统一顶边 Y 坐标，确保左右横滑到 123 或发送区域时绝不误切精调档
+            if let bottomRowView = gesture.view?.superview ?? gesture.view {
+                trackpadBottomRowTopY = bottomRowView.convert(bottomRowView.bounds, to: view).minY
+            } else {
+                trackpadBottomRowTopY = loc.y - 20
+            }
             if settings.hapticLevel > 0 {
                 lightFeedback.impactOccurred()
                 lightFeedback.prepare()
                 selectionFeedback.prepare()
             }
-            setTrackpadVisualState(active: true)
+            setTrackpadVisualState(active: true, fineMode: false)
         case .changed:
             guard isTrackpadMode else { return }
             let dx = loc.x - trackpadLastPoint.x, dy = loc.y - trackpadLastPoint.y
             trackpadLastPoint = loc
-            trackpadAccX += dx; trackpadAccY += dy
+
+            let isComposingSyllableMode = (!currentPreedit.isEmpty && settings.syllableCursorEnabled)
+
+            // 细节一 & 三（防过冲 + 屏蔽底行全宽 + 锁档至松手）：先判定是否上滑越过整条底行进入字母区，再结算水平位移
+            if isComposingSyllableMode && !trackpadFineMode {
+                let aboveWholeBottomRow = (loc.y <= trackpadBottomRowTopY - 14.0)
+                let movedUpEnough = (trackpadStartPoint.y - loc.y) >= 20.0
+                if aboveWholeBottomRow && movedUpEnough {
+                    trackpadFineMode = true
+                    // 跨界瞬间清空未结算的粗调余量，彻底杜绝切档瞬间多跳一整节音节的过冲；正上滑原地切档，斜上滑随即沿水平方向微调
+                    trackpadAccX = 0
+                    trackpadAccY = 0
+                    if settings.hapticLevel > 0 {
+                        selectionFeedback.selectionChanged()
+                        selectionFeedback.prepare()
+                    }
+                    setTrackpadVisualState(active: true, fineMode: true)
+                    return
+                }
+                // 向上拉离底行但尚未过 14pt 迟滞线时，抑制粗调横向累加，防止斜上滑起手瞬间误甩一整节音节
+                let pullingUpToSwitch = (loc.y < trackpadBottomRowTopY && dy < -1.5 && abs(dy) > abs(dx) * 0.85)
+                if !pullingUpToSwitch {
+                    trackpadAccX += dx
+                }
+            } else {
+                trackpadAccX += dx
+            }
+
             let stepPts = settings.cursorStepPoints
             if abs(trackpadAccX) >= stepPts {
                 let steps = Int(trackpadAccX / stepPts)
                 trackpadAccX -= CGFloat(steps) * stepPts
-                moveCursorHorizontally(steps: steps)
+                moveCursorHorizontally(steps: steps, forceSingleChar: trackpadFineMode)
                 if settings.hapticLevel > 0 {
                     selectionFeedback.selectionChanged()
                     selectionFeedback.prepare()
                 }
             }
-            if abs(trackpadAccY) >= 24 {
-                let lines = Int(trackpadAccY / 24); trackpadAccY -= CGFloat(lines) * 24
-                moveCursorVertically(lines: lines)
-                if settings.hapticLevel > 0 {
-                    selectionFeedback.selectionChanged()
-                    selectionFeedback.prepare()
+
+            // 仅在非拼写态（已上屏正文）启用纵向换行移动，拼写态纵向通道完全留给空间切档，不产生多余震动
+            if currentPreedit.isEmpty {
+                trackpadAccY += dy
+                if abs(trackpadAccY) >= 24 {
+                    let lines = Int(trackpadAccY / 24); trackpadAccY -= CGFloat(lines) * 24
+                    moveCursorVertically(lines: lines)
+                    if settings.hapticLevel > 0 {
+                        selectionFeedback.selectionChanged()
+                        selectionFeedback.prepare()
+                    }
                 }
             }
         case .ended, .cancelled, .failed:
-            isTrackpadMode = false; setTrackpadVisualState(active: false)
+            isTrackpadMode = false
+            trackpadFineMode = false
+            setTrackpadVisualState(active: false, fineMode: false)
         default: break
         }
     }
 
-    private func setTrackpadVisualState(active: Bool) {
-        let targetAlpha: CGFloat = active ? 0.35 : 1.0
+    private func setTrackpadVisualState(active: Bool, fineMode: Bool = false) {
+        let targetAlpha: CGFloat = active ? (fineMode ? 0.22 : 0.35) : 1.0
         UIView.animate(withDuration: 0.14) {
             for cap in self.letterKeyViews.values { cap.titleLabel.alpha = targetAlpha }
         }
     }
 
-    private func moveCursorHorizontally(steps: Int) {
+    private func moveCursorHorizontally(steps: Int, forceSingleChar: Bool = false) {
         guard steps != 0 else { return }
         let gen = nextGeneration()
         let limit = isCandidatesExpanded ? expandedFetchLimit : 18
-        let syllableStepOn = settings.syllableCursorEnabled
+        let useSyllableStep = settings.syllableCursorEnabled && !forceSingleChar
         rimeQueue.async { [weak self] in
             guard let self = self else { return }
             if self.rimeBridge.isComposing() {
                 var effectiveSteps = steps
-                // 音节级光标步进：开启时在拼写态按 preedit 空格边界跳动；单音节时自动回退逐字符
-                if syllableStepOn, abs(steps) == 1 {
+                // 整音节粗调（底行全宽区域）：按 preedit 空格边界整节跳动；进入字母区精调或单音节时自动逐字母微调
+                if useSyllableStep {
                     let curSnap = self.rimeBridge.fetchSnapshot(1)
                     let pre = curSnap.preeditText
                     let caret = curSnap.caretPosition
                     let utf16Arr = Array(pre.utf16)
                     if utf16Arr.contains(32) { // ASCII space
-                        if steps < 0 && caret > 0 {
-                            var pos = caret - 1
-                            while pos > 0 && utf16Arr[pos - 1] == 32 { pos -= 1 }
-                            while pos > 0 && utf16Arr[pos - 1] != 32 { pos -= 1 }
+                        var pos = caret
+                        let repeatCount = min(4, abs(steps))
+                        if steps < 0 {
+                            for _ in 0..<repeatCount {
+                                guard pos > 0 else { break }
+                                pos -= 1
+                                while pos > 0 && utf16Arr[pos - 1] == 32 { pos -= 1 }
+                                while pos > 0 && utf16Arr[pos - 1] != 32 { pos -= 1 }
+                            }
                             effectiveSteps = pos - caret
-                        } else if steps > 0 && caret < utf16Arr.count {
-                            var pos = caret
-                            while pos < utf16Arr.count && utf16Arr[pos] == 32 { pos += 1 }
-                            while pos < utf16Arr.count && utf16Arr[pos] != 32 { pos += 1 }
+                        } else {
+                            for _ in 0..<repeatCount {
+                                guard pos < utf16Arr.count else { break }
+                                while pos < utf16Arr.count && utf16Arr[pos] == 32 { pos += 1 }
+                                while pos < utf16Arr.count && utf16Arr[pos] != 32 { pos += 1 }
+                            }
                             effectiveSteps = pos - caret
                         }
                     }
