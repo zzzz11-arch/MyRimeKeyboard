@@ -1339,7 +1339,7 @@ final class EmojiLookup {
     }
 }
 
-// MARK: - 汉字首笔画查询（1=一横 2=丨竖 3=丿撇 4=丶点 5=乛折）
+// MARK: - 汉字首笔画查询（1=一横 2=丨竖 3=丿撇 4=丶点 5=乛折；内置 2,500+ 高频字表 + 支持 SharedSupport/first_strokes.txt 全量覆盖）
 final class FirstStrokeLookup {
     static let shared = FirstStrokeLookup()
     private var map: [Character: Int] = [:]
@@ -1368,12 +1368,13 @@ final class FirstStrokeLookup {
 
     private func loadStarterTable() {
         let groups: [(Int, String)] = [
-            (1, "一丁七万三下不与专且世东两严丽事二于互五亚再百而面革平干开王天夫无元云正玉示未末本术打找把报拉拍推提接换控操支改政故教散数整车转软轻较辅辆载十土在地下场城基塔增声大太奇套夹要威石破硬确研砖西木机权材村条来杨松板极林果枝枪架柏染查标校样根格案桌梅梦梯检棉棋棒森植楼概模工左巧差古右可耳职联聚雨雪雷零需震露青静花草茶药菜蓝落著藏苹果节范英茂获萨营萧苏苦若莫荒荣荡薪薄盖蔬菜走起越超赶赴趋赵趟趣表规现理球班环玩珍珠玻瑞琴琳琼瑶画更束豆克卖赤赫奔奋夺契奖奥妻姜毒素责长韦韧韩顶项顺须顽顾顿颁预领颇颈频颗题颜额颠"),
-            (2, "中串临上止步此卡北业旧归目直相省看真眼着睡睛瞧日早时明旺星映昨是显晚景晴暂暖暗暴口只叫吃各合吉同向吓吗吧含听吵吸吹呀呆呈告员呢周味呵呼命和咏咋咖咬咱哀品哄哇哈响哥哨哭哲唇唐唤唯唱商啊啡啤啥啦喂善喇喊喝喵喜喷嗅嘴嘻器山岁岂岛岩岭岸峰崇水四回因团园围固国图圆圈田由甲申电男界留略番足跃跌跑距跟路跳踏踩光当肖尘尖尚尝常党堂掌赏裳虫虽虾蚂蚊蚕蛋蛙蜂蜜蝶融螺蟹蠢见观贝贞负财贡货质贩贪贫购贯贱贴贵贷贸费贺贼资赏赔赖赚赛赞赠骨高黑默黔点非靠悲辈斐裴武歧历师帅帐帕帖帝带席帮帽幅幕币"),
-            (3, "人入八几九千个久么乃及什么今介从他付代令以仪们仰仲件任份仿企伊伍休众优伙会伟传伤伦伪伯伴伸似但位低住体何余佛作你佩佳使例供依侠侦侧侨便促俄俊俗保信修俯俱倍倒候借倦值倾假偏做停健偶偷偿像僧儿先免手白的皇皆禾利私秋种科秒秘租称移程稍税稳稿稻竹笑笔笛符第等答策签简算管箭箱篇篮筹籍月朋服朗望朝期用金针钉钓钟钢钥钦钧钩钱铁铃铜银铭铲链销锁锅锋错锡锤锦键镜生失年午牛物特牧风凡凤我自息臭鼻反质欣所近返迎追退送逃透逐递途通逛造逢连进远违运还这迫述迷适选逊逗逝速逮周逸逼遇遍道遗遥遭遮遵避邀迈斤丘兵岳乒乖乘乞亿毛气氢氧氯氮氛氟爪爬爱爵父爷爸爹片版牌牙牡牢牲牵犀犬犯状狂狐狗狠独狮狱狼猎猛猜猴献瓜瓢瓦瓶瓷甘甚甜甩甸畅异疏疑"),
-            (4, "主为义之六市亡交亦产京亮亲亭享火灭灯灰灵灶灿灼炉炎炒炫炮炸点烂烈烤烦烧热焦燃爆心必忘忙快怕怀态怒思急怨怪恋恐恒恢恨恩悦悬情惊惜惠恶想惹感愧慈慢懂懒汉汗江池汤汪汽沃沈沉沙沟没沧河油治沿泊法泛泡波泣泥注泪泳洋洗洛洞津洪活洽派流浅测济浑浓浙浩浪浮浴海涂消涉涌液涵淋淡深混清渐渡渣温港渴游湖湘湾湿溃源溜溪溶滑满滤滥滨滴滚漂漏演漠漫涨激浊灌言计认讨让训议讯记讲许论设访证评识诉词译试诗诚话诞询该详语误说请诸读课谁调谅谈谋谓谢谨谱广庄庆床序库应底店庙府庞废度座庭康庸廉廊宝安完宏宗官宙定宛宜实宠审客宣室宪宫害宴家容宽宾宿寂寄密富寒察寡文齐高斗方施旁旅族旗衣补初衫衬袋袍袖被袭装裕裤裙裸礼社祖祝神祥票祭禁福禅祸米类粉粒粗粘粮粹精糊糕糖糟糠羊美羞群善羡羹病症疼疾疲痛痒痕痘痢瘦瘟瘤癌立站竞竟章童端竭音韵意门问闯闭闲间闷闹闻闽阀阁阅阉阎阐阔"),
-            (5, "了子孔孙孩孤也习书买飞女好如妇妈妖妙妥妨妹妻姆姐姑姓委姿娃娘娱娶婆婚婶媒嫁嫩红约级纪纯纲纳纵纷纸纹纺纽线练组绅细织终绊绍经结绕绘给绝统继绩绪续维绵综绿缓编缘缚缝缩缴己已巴巷弓引张弥弦弧弯弱弹强马驰驱驳驴驶驹驻驾驿骂骄验骑骗骚骤队防阳阴阵阶阻阿附际陆陈降限院除险陪陶陷隆随隐隔障力办劝加务动助努劲劳势勇勉勒勤又叉双发叠民那皮司寻导寿将尊对小少尔尸尺尼尽尾局层居屈屋屎屏屑展属屠屡履巾市布并幸幻幼幽廷延建异弃弄弊式弗弘弟录彗形彩彪彭影")
+            (1, "一丁七万丈三上下不与丐丑专且世丙业丛东丝丢两严丧丽举事二于亏云互五井亚些亟元克共其再匪匹区医匿十卖厂厅历厉压厌厕厘厚原厢厦厨厮取可土圣在圩地场均坊坎坏坐坑块坚坛坝坞坟坠坡坤坦坪坯坷垃垄型垒垛垢垦垫垮埃埋城埔域埠培基堆堕堡堤堪堰堵塌塑塔塘塞填境墅墓墙增墨墩壁壑声夏大天太夫夭央夯夷夸夹夺奇奈奉奋契奔奖套奥妻姜威寸寺寿封屯工左巧巨巩巫差布干平幸开戈戊戌戍戎成戒或戚截戴扑扒打扔托扛扣执扩扫扬扭扮扯扰扳扶批扼找承技抄抉把抑抒抓投抖抗折抚抛抠抡抢护报披抬抱抵抹押抽抿拂拄担拆拇拈拉拌拍拎拐拒拓拔拖拗拘拙招拟拢拣拥拦拧拨择括拭拯拱拳拴拷拼拽拾拿持挂指按挎挑挖挚挛挝挟挠挡挣挤挥挨挪挫振挺挽捂捅捆捉捍捎捏捐捕捞损捡换捣捧据捶捷捻掀掂掇授掉掏掐排掖掘掠探接控推掩措掬掰掷掸掺揉揍描提插揖揣揩揪揭援揽搀搁搂搅搏搓搜搞搬搭携摄摆摇摊摔摘摧摩摸摹撑撒撕撞撤撩撬播撮撰撵撼擂擅操擎擒擦攀支改政故教散数整无既更期木未末本术朱朴朵机朽杀杂权杆杈杉李杏材村杖杜杞束杠条来杨杭杯杰松板极构枇枉析枕林枚果枝枢枣枪枫枯架柄柏某柑染柜柠查柬柯柱柳柴柿标栈栋栏树栓栖栗校株样核根格栽桂桃桅框案桌桐桑桓桔档桥桦桩桶梁梅梆梗梢梦梧梨梭梯械梳检棉棋棍棒棕棘棚棠森棱棵棺椅植椎椒椰楞楷楼概榄榆榕榛榜榨槽模横樱橡橱檀欺正歪毒爽牙玉王玖玛玩玫环现玲玻珀珊珍珠班球琅理琉琐琢琥琪琳琴琵琶琼瑛瑞瑟瑰瑶璃璞璧百石矿码砂砌砍研砖砚砧破砸础硅硕硝硫硬确硼碎碑碗碟碧碰碳碴磁磨磷礁示票祭禁素而耍耐耳聊职联聘聚聪艾节芋芍芒芙芝芦芬芭花芳芹芽苇苍苏苑苔苗苟若苦苫苯英苹茂范茄茅茉茎茗茧茨茫茶茸荆草荐荒荔荚荡荣荤荧荫药荷莉莎莓莫莱莲获莹莽菇菊菌菜菠菩菱菲萌萎萝萤营萧萨落著葛葡董葫葬葱葵蒂蒙蒜蒸蓄蓉蓝蓬蔑蔓蔗蔚蔡蔬蔽蕉蕊蕴蕾薄薪薯藏藤藩藻表西要覆规豆赤赦赫走赴赵赶起趁超越趋趟趣车轧轨轩转轮软轰轻载轿较辅辆辉辑输辕辖辙邪酌配酒酣酥酪酬酷酸酿醉醋醒雅雨雪雯零雷雹雾需震霉霍霓霜霞露霸霹青静面革鞋鞍鞠鞭韦韧韩顶项顺须顽顾顿颁预领颇颈频颗题颜额颠飘黄鼓龙"),
+            (2, "中丰串临兄光党内冈北卓占卡卢卤口古句另叨叩只叫召叮台史右叶号司叹叼叽吁吃各合吉吊同名后吏吐向吓吗君吝吞吟吠否吧吨吩含听吭吮吱吴吵吸吹吻吼呀呆呈告呐呕员呛呜呢周味呵呼命咀咂咄咆咋和咏咐咒咔咕咖咙咚咛咬咱咳咸咽哀品哄哆哇哈哉响哎哑哗哟哥哨哩哪哭哮哲哺哼唁唆唇唉唐唤唧售唯唱唾啃商啊啡啤啥啦啧啪啬啸喂喇喊喜喝喵喷喻嗅嗓嗜嗦嗨嗯嘉嘘嘛嘴嘻嘿器噪噬嚼囊四回因团园困围固国图圆圈堂小少尖尘尚尝山屹屿岁岂岐岗岚岛岩岭岸峡峰峻崇崎崩嵌巍巾币帅帆师希帐帕帖帘帚帝带席帮常帽幅幕归当彪影悲掌斐日旦旧旨早旬旭旱时旺昂昆昌明昏易昔星映春昨昭是昵昼显晃晋晒晓晕晚晨普景晰晴晶智暂暑暖暗暮暴曙曝止此步武歧水田由甲申电男甸画界畏畔留畜略番畸皿盂盆盈益盎监盒盔盖盘盛盟目盯盲直相盼盾省眉真眠眨眩眶眸眺眼着睁睐睛睡督睦瞄瞅瞒瞧瞪瞬瞳瞻网肉肖虎虏虐虑虚虞虫虱虹虽虾蚀蚁蚂蚊蚕蚜蛇蛋蛙蛛蛟蛤蛮蛰蛾蜂蜜蜡蜥蜻蝉蝶融螺蟹蠢裳裴见贝贞负贡财责贤败账货贩贪贫贬购贮贯贱贴贵贷贸费贺贼贾贿赂赃资赊赋赌赏赐赔赖赚赛赞赠足趴跃跌跑跛距跟跨跪路跳践踏踢踩踪蹄辈非靠骨黑黔默"),
+            (3, "丘个乃久么乒乖乘九乞乱乳人亿什仁仆仇今介仍从仑仓仔他仗付仙代令以仪们仰仲件价任份仿企伊伍伏伐休众优伙会伟传伤伦伪伯估伴伸似伽但位低住佐佑体何余佛作你佣佩佬佳使侃侄例侍供依侠侣侦侧侨侮侯侵便促俄俊俗保信修俯俱倍倒倔候倚借倡倦倩值倾假偏做停健偶偷偿傀傅傍储傲傻像僧僵儒儿先免兔入八兵几凡凤凭凯凰利千升午华协卑卒及反受垂失射尔岳年彩往征径待很律徐徒得徘徙御微德息我所手拜斤斥月有朋服朗望朝欠次欢欣欧欲款歇歉歌毛气氛氟氢氧氮氯爪爬爱爵父爷爸爹片版牌牒牛牡牢牧物牲牵特犀犬犯状狂狐狗狠狡独狭狮狱狼猎猛猜猫献猴瓜瓢瓣瓦瓶瓷甘甚甜生用甩畅疏疑白皂的皆皇皎皑看矢知矩矫短矮禾秀私秃秋种科秒秘租秤秦秩积称移秽稀程稍税稚稳稻稼稽稿穆竹竺竿笃笋笑笔笛笠符笨第等筋筑筒答策筛筝筹签简算管箭箱篇篮篱籍系繁肋肌肚肝肠股肥肩肯育肺肾胃胆背胎胖胜胞胡胸能脆脉脊脏脑脓脚脱脸脾腊腐腹腾腿臂自臭舟航般舰船艇血衅行衍衔街衡质身躯躲躺辞迈迎运近返还这进远违连迫述迷追退送适逃选逊透逐递途逗通逛逝速造逢逮逸逼遇遍道遗遥遭遮遵避邀采重金钅针钉钊钎钒钓钙钛钞钟钠钢钥钦钧钩钮钱钳钻钾铁铂铃铅铆铜铝铬铭铮铰铲银铸铺链销锁锅锋错锡锤锦锭键锯锰镜长风饥饭饮饰饱饲饵饶饺饼饿馅馆馈鬼魂魄魅魏魔鱼鲁鲜鲤鲸鳄鸟鸠鸡鸣鸥鸦鸭鸯鸳鸽鸿鹅鹤鹰鼻"),
+            (4, "为主义之亡交亦产享京亭亮亲六冬冯冰决况冶冷准凉凌减凑凝初判前剪半卷叛启善头宁它宇守安宋完宏宗官宙定宛宜宝实宠审客宣室宪宫害宴家容宽宾宿寂寄密富寒察寡市并广庄庆庇床序库应底店庙府庞废度座庭康庸廉廊弃心必忆忏忘忙快忱怀态怒怕怜思急怨怪总恋恐恒恢恨恩恶悦悬情惊惜惠想惹意感愧慈慢懂懒户房扁扇文斋斗料斜方施旁旅族旗曾毫永汁求汇汉汗汝江池污汤汪汰汲汹汽汾沁沃沈沉沐沙沛沟没沧河油治沿泄泉泊泌法泛泡波泣泥注泪泳泽洋洗洛洞津洪洲活洽派流浅浊测济浑浓浙浩浪浮浴海涂消涉涌涨液涵淋淡深混清渐渡渣温港渴游渺湖湘湾湿溃源溜溪溶滑滚满滤滥滨滴漂漆漏演漠漫激灌火灭灯灰灵灶灼灿炉炎炒炫炮炸点烂烈烤烦烧热烹焦煎煮燃爆疗疚疤疫疲疼疾病症痒痕痘痛痢瘟瘤瘦癌盗礼社祖祝神祥祸禄禅福究穷空穿突窃窄窗窝窟立站竞竟章童竭端米类粉粒粗粘粮粹精糊糕糖糟糠羊美羞羡群羹衣补衫衬衰衷袋袍袖被袭装裕裙裤裸言誉警计订认讨让训议讯记讲讳讶许论讼讽设访诀证评诅识诈诉诊词译试诗诚话诞询诣该详语误诱诲说诵请诸诺读课谁调谅谈谋谍谎谐谓谢谨谱辛辣辨辩门闪闭问闯闲间闷闹闻闽阀阁阅阉阎阐阔音韵首高齐"),
+            (5, "也习书买了允充力劝办加务动助努劲劳势勇勉勒勤卫印即却卸参又叉双发叠女奴奶奸好如妇妈妖妙妥妨妹姆姐姑姓委姿娃娘娱娶婆婚婶媒嫁嫩子孔孙孤孩对寻导将尊尸尺尼尽尾局层居屈屋屎屏屑展属屠屡履己已巴巷幻幼幽延廷建异弄弊式弓引弗弘弟张弥弦弧弯弱弹强录彗形彭恳戏柔民皮矛红约级纪纯纲纳纵纷纸纹纺纽线练组绅细织终绊绍经结绕绘给绝统继绩绪续维绵综绿缓编缘缚缝缩缴羽翅翔翻耀艰观那队防阳阴阵阶阻阿附际陆陈降限院除险陪陶陷隆随隐隔障难飞马驰驱驳驴驶驹驻驾驿骂骄验骑骗骚骤")
         ]
+        map.reserveCapacity(2593)
         for (code, chars) in groups { for ch in chars { map[ch] = code } }
     }
 }
@@ -1518,14 +1519,14 @@ final class PinyinTouchCorrector {
     }()
 
     private static let qwertyNeighbors: [Character: [Character]] = [
-        "q": ["w", "a"], "w": ["q", "e", "a", "s"], "e": ["w", "r", "s", "d"], "r": ["e", "t", "d", "f"],
-        "t": ["r", "y", "f", "g"], "y": ["t", "u", "g", "h"], "u": ["y", "i", "h", "j"], "i": ["u", "o", "j", "k"],
+        "q": ["w", "a"], "w": ["e", "q", "a", "s"], "e": ["w", "r", "s", "d"], "r": ["e", "t", "d", "f"],
+        "t": ["r", "y", "f", "g"], "y": ["u", "t", "g", "h"], "u": ["y", "i", "h", "j"], "i": ["u", "o", "j", "k"],
         "o": ["i", "p", "k", "l"], "p": ["o", "l"],
-        "a": ["q", "w", "s", "z"], "s": ["a", "w", "e", "d", "z", "x"], "d": ["s", "e", "r", "f", "x", "c"],
-        "f": ["d", "r", "t", "g", "c", "v"], "g": ["f", "t", "y", "h", "v", "b"], "h": ["g", "y", "u", "j", "b", "n"],
-        "j": ["h", "u", "i", "k", "n", "m"], "k": ["j", "i", "o", "l", "m"], "l": ["k", "o", "p"],
-        "z": ["a", "s", "x"], "x": ["z", "s", "d", "c"], "c": ["x", "d", "f", "v"],
-        "v": ["c", "f", "g", "b"], "b": ["v", "g", "h", "n"], "n": ["b", "h", "j", "m"], "m": ["n", "j", "k"]
+        "a": ["s", "q", "w", "z"], "s": ["a", "d", "w", "e", "z", "x"], "d": ["s", "f", "e", "r", "x", "c"],
+        "f": ["d", "g", "r", "t", "c", "v"], "g": ["f", "h", "t", "y", "v", "b"], "h": ["g", "j", "y", "u", "b", "n"],
+        "j": ["h", "k", "u", "i", "n", "m"], "k": ["j", "l", "i", "o", "m"], "l": ["k", "o", "p"],
+        "z": ["x", "a", "s"], "x": ["z", "c", "s", "d"], "c": ["x", "v", "d", "f"],
+        "v": ["c", "b", "f", "g"], "b": ["v", "n", "g", "h"], "n": ["b", "m", "h", "j"], "m": ["n", "j", "k"]
     ]
 
     private static let fastSuffixRules: [(bad: String, good: String)] = [
@@ -1728,6 +1729,133 @@ final class PinyinTouchCorrector {
         }
         return nil
     }
+
+    /// 提取 preeditText 中的纯字母分词序列
+    static func preeditTokens(_ preeditText: String) -> [String] {
+        var result: [String] = []
+        var cur = ""
+        for ch in preeditText.lowercased() {
+            if ch.isASCII && ch.isLetter {
+                cur.append(ch)
+            } else if !cur.isEmpty {
+                result.append(cur)
+                cur = ""
+            }
+        }
+        if !cur.isEmpty { result.append(cur) }
+        return result
+    }
+
+    /// 3) 中段孤立声母串纠错：当 preedit 被切出 >= 3 个连续单字母碎片（如 tong yan g w w n ti -> g w w n），
+    ///    在碎片团内尝试将单个字母替换为 QWERTY 邻键元音，生成完整候选原码供 Rime 探测音节压缩收益
+    static func fragmentedClusterFixes(rawInput: String, preeditText: String, skipFirstKey: Bool) -> [String] {
+        let lower = rawInput.lowercased()
+        guard lower.count >= 6 else { return [] }
+        let toks = preeditTokens(preeditText)
+        guard toks.joined() == lower else { return [] }
+
+        let vowels: Set<Character> = ["a", "e", "i", "o", "u"]
+        var results: [String] = []
+        let rawChars = Array(lower)
+        var i = 0
+        while i < toks.count {
+            if toks[i].count == 1 {
+                var j = i
+                while j < toks.count && toks[j].count == 1 { j += 1 }
+                if j - i >= 3 {
+                    let offset = toks[0..<i].reduce(0) { $0 + $1.count }
+                    let cluster = Array(toks[i..<j].compactMap { $0.first })
+                    for k in 0..<cluster.count {
+                        let rawIdx = offset + k
+                        if skipFirstKey && rawIdx == 0 { continue }
+                        guard let neighbors = qwertyNeighbors[cluster[k]] else { continue }
+                        for nb in neighbors where vowels.contains(nb) {
+                            var testCluster = cluster
+                            testCluster[k] = nb
+                            var formsValid = false
+                            let lowA = max(0, k - 2)
+                            let highB = min(testCluster.count, k + 3)
+                            outer: for a in lowA...k {
+                                for b in (k + 1)...highB where (b - a) >= 2 {
+                                    let sub = String(testCluster[a..<b])
+                                    if validSyllables.contains(sub) {
+                                        formsValid = true
+                                        break outer
+                                    }
+                                }
+                            }
+                            if formsValid {
+                                var candChars = rawChars
+                                candChars[rawIdx] = nb
+                                let candStr = String(candChars)
+                                if !results.contains(candStr) {
+                                    results.append(candStr)
+                                    if results.count >= 3 { return results }
+                                }
+                            }
+                        }
+                    }
+                }
+                i = j
+            } else {
+                i += 1
+            }
+        }
+        return results
+    }
+
+    /// 4) 孤立单韵母断层备选纠错：当 preedit 出现孤立单韵母 "o"（如 xu o ba）且与前音节拼合（xuo）非法时，
+    ///    探测前音节首字母的 QWERTY 邻键（优先同排 z / c）拼出合法音节（zuo / cuo），仅作为第 2 位起备选项
+    static func isolatedVowelFaultFixes(rawInput: String, preeditText: String, skipFirstKey: Bool) -> [String] {
+        let lower = rawInput.lowercased()
+        guard lower.count >= 3 else { return [] }
+        let toks = preeditTokens(preeditText)
+        guard toks.count >= 2, toks.joined() == lower else { return [] }
+
+        var results: [String] = []
+        let rawChars = Array(lower)
+        var offset = 0
+        for idx in 1..<toks.count {
+            let prevTok = toks[idx - 1]
+            let curTok = toks[idx]
+            if curTok == "o", prevTok.count >= 2, !validSyllables.contains(prevTok + "o") {
+                if !(skipFirstKey && offset == 0), let firstCh = prevTok.first,
+                   let neighbors = qwertyNeighbors[firstCh] {
+                    let rest = String(prevTok.dropFirst()) + "o"
+                    for nb in neighbors {
+                        if validSyllables.contains(String(nb) + rest) {
+                            var candChars = rawChars
+                            candChars[offset] = nb
+                            let candStr = String(candChars)
+                            if !results.contains(candStr) {
+                                results.append(candStr)
+                                if results.count >= 3 { return results }
+                            }
+                        }
+                    }
+                }
+            }
+            offset += prevTok.count
+        }
+        return results
+    }
+
+    /// 5) 单音节吞并分词探测判定（如 juanf / juanh 被 Rime 吞并为单音节 juan 时，返回需要插入分词符的位置信息）
+    static func swallowedSplitProbeInfo(rawInput: String, preeditText: String, topCandidate: String?) -> (tailChar: Character, spacedPinyin: String)? {
+        guard let top = topCandidate, top.count == 1 else { return nil }
+        let toks = preeditTokens(preeditText)
+        guard let lastTok = toks.last, lastTok.count >= 3 else { return nil }
+        if validSyllables.contains(lastTok) || prefixNextLetters[lastTok] != nil { return nil }
+        let prefix = String(lastTok.dropLast())
+        guard let tailCh = lastTok.last,
+              validSyllables.contains(prefix),
+              validSyllableStarts.contains(tailCh),
+              rawInput.lowercased().hasSuffix(lastTok) else { return nil }
+        var spacedToks = Array(toks.dropLast())
+        spacedToks.append(prefix)
+        spacedToks.append(String(tailCh))
+        return (tailCh, spacedToks.joined(separator: " "))
+    }
 }
 
 // MARK: - 物理惯性滚动与边缘阻尼回弹控制器
@@ -1763,6 +1891,14 @@ private final class InertialScroller {
     deinit { stop() }
 }
 
+// MARK: - 顶部展开箭头防漏点按钮（向左外扩 6pt + 上下外扩 4pt）
+private final class TolerantExpandButton: UIButton {
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        let expanded = CGRect(x: bounds.minX - 6, y: bounds.minY - 4, width: bounds.width + 10, height: bounds.height + 8)
+        return expanded.contains(point)
+    }
+}
+
 // MARK: - 顶部候选栏（按钮复用池 + 宽度测量缓存 + 物理惯性滑行/回弹 + 长按删词）
 private final class CandidateBarView: UIView {
     var onSelectCandidate: ((Int) -> Void)?
@@ -1771,7 +1907,7 @@ private final class CandidateBarView: UIView {
 
     private let clipContainer = UIView()
     private let contentView = UIView()
-    private let expandButton = UIButton(type: .system)
+    private let expandButton = TolerantExpandButton(type: .system)
     private let dividerView = UIView()
 
     private var buttonPool: [UIButton] = []
@@ -1784,7 +1920,7 @@ private final class CandidateBarView: UIView {
     private var widthCache: [String: CGFloat] = [:]
 
     private let candidateFont = UIFont.systemFont(ofSize: 19.5, weight: .regular)
-    private let arrowHitWidth: CGFloat = 48
+    private let arrowHitWidth: CGFloat = 54
 
     private static let firstPillBgColor = UIColor { trait in
         trait.userInterfaceStyle == .dark ? UIColor(white: 1.0, alpha: 0.18) : UIColor(white: 1.0, alpha: 0.96)
@@ -1806,7 +1942,7 @@ private final class CandidateBarView: UIView {
         addSubview(dividerView)
 
         expandButton.tintColor = .label
-        expandButton.addTarget(self, action: #selector(handleExpandTap), for: .touchUpInside)
+        expandButton.addTarget(self, action: #selector(handleExpandTap), for: .touchDown)
         addSubview(expandButton)
         setExpanded(false)
 
@@ -1912,13 +2048,14 @@ private final class CandidateBarView: UIView {
         dividerView.frame = CGRect(x: bounds.width - arrowHitWidth, y: 10, width: 0.5, height: max(0, h - 20))
         expandButton.frame = CGRect(x: bounds.width - arrowHitWidth, y: 0, width: arrowHitWidth, height: h)
 
-        var x: CGFloat = 6
+        var x: CGFloat = 4
         for idx in 0..<visibleCount {
             let btn = buttonPool[idx]
             let textW = measuredWidth(for: btn.title(for: .normal) ?? "")
             let isPill = (idx == 0 && highlightFirstPill)
             let btnH: CGFloat = isPill ? min(h - 6, 36) : min(h - 4, 40)
-            let btnW: CGFloat = isPill ? max(38, textW + 14) : max(32, textW + 14)
+            // 对齐 iOS 原生实测间距：单字中心距 41.0pt、相邻两字净空白 ~24.6pt（单屏展示 9 个单字）
+            let btnW: CGFloat = isPill ? max(42, textW + 22) : max(41, textW + 24)
             btn.frame = CGRect(x: x, y: (h - btnH) * 0.5, width: btnW, height: btnH)
             x += btnW
         }
@@ -2661,6 +2798,10 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var currentDynamicShortcuts: [String] = []
     private var currentRimeCandidates: [String] = []
     private var currentCorrectedCandidates: [String] = []
+    private var currentPromotedCorrections: [String] = []
+    private var currentSecondaryCorrections: [String] = []
+    private var currentSplitProbeCandidates: [String] = []
+    private var currentSplitProbeSpacedPinyin: String? = nil
     private var currentEmojiMatches: [String] = []
     private var currentNextWordSuggestions: [String] = []
     private var displayCandidates: [String] = []
@@ -3479,6 +3620,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     private func toggleExpandedCandidates() {
+        flushAllActiveLetterTouches(reason: "expand_rollover")
         triggerFeedback()
         setExpandedCandidates(!isCandidatesExpanded)
     }
@@ -4396,45 +4538,134 @@ final class CustomKeyboardViewController: UIInputViewController {
             _ = self.rimeBridge.processKey(Int32(ascii), modifiers: 0)
 
             guard self.isLatestGeneration(gen) else { return }
-            // 先抓取用户原始输入快照：无论是否触发纠错，输入框原码（如 vr / vx / yiu）永远不被篡改
+            // 先抓取用户原始输入快照：无论是否触发纠错，输入框原码（如 vr / vx / yiu / juanf）永远不被篡改
             let snap = self.rimeBridge.fetchSnapshot(limit)
             var corrected: [String] = []
+            var promoted: [String] = []
+            var secondary: [String] = []
+            var splitProbed: [String] = []
+            var splitSpaced: String? = nil
 
-            if adjacentOn, !snap.rawInput.isEmpty {
-                let rawNow = snap.rawInput
-                let caretAtEnd = (snap.caretPosition >= snap.preeditText.utf16.count)
-                let hasCJK: (String) -> Bool = { word in
-                    word.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+            let rawNow = snap.rawInput
+            let caretAtEnd = (snap.caretPosition >= snap.preeditText.utf16.count)
+            let hasCJK: (String) -> Bool = { word in
+                word.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+            }
+
+            func probeFullRaw(_ candidateRaw: String, maxCount: Int) -> RimeSnapshot {
+                self.rimeBridge.clearComposition()
+                for scalar in candidateRaw.unicodeScalars {
+                    _ = self.rimeBridge.processKey(Int32(scalar.value), modifiers: 0)
                 }
+                return self.rimeBridge.fetchSnapshot(maxCount)
+            }
 
-                // 1) 仅当 Rime 尚未给出正常中文候选、或尾音节明确非法时，按最后一个音节做单步纠错探测，随即还原 Rime 原码
+            func restoreOriginalRaw() {
+                self.rimeBridge.clearComposition()
+                for scalar in rawNow.unicodeScalars {
+                    _ = self.rimeBridge.processKey(Int32(scalar.value), modifiers: 0)
+                }
+            }
+
+            if !rawNow.isEmpty && caretAtEnd {
                 let rimeHasCJK = snap.candidates.contains(where: hasCJK)
-                if caretAtEnd, !rimeHasCJK,
-                   let fix = PinyinTouchCorrector.matchImpossibleSuffix(rawInput: rawNow, preeditText: snap.preeditText, skipFirstKey: skipFirst),
-                   rawNow.count >= fix.deleteCount {
-                    let originalSuffix = String(rawNow.suffix(fix.deleteCount))
-                    for _ in 0..<fix.deleteCount { _ = self.rimeBridge.processKey(0xFF08, modifiers: 0) }
-                    for scalar in fix.replacement.unicodeScalars { _ = self.rimeBridge.processKey(Int32(scalar.value), modifiers: 0) }
-                    let probed = self.rimeBridge.fetchCandidates(8).filter(hasCJK)
-                    for _ in 0..<fix.replacement.count { _ = self.rimeBridge.processKey(0xFF08, modifiers: 0) }
-                    for scalar in originalSuffix.unicodeScalars { _ = self.rimeBridge.processKey(Int32(scalar.value), modifiers: 0) }
-                    corrected = probed
+
+                if adjacentOn {
+                    // 1) 无中文候选时的尾音节单步纠错
+                    if !rimeHasCJK,
+                       let fix = PinyinTouchCorrector.matchImpossibleSuffix(rawInput: rawNow, preeditText: snap.preeditText, skipFirstKey: skipFirst),
+                       rawNow.count >= fix.deleteCount {
+                        let originalSuffix = String(rawNow.suffix(fix.deleteCount))
+                        for _ in 0..<fix.deleteCount { _ = self.rimeBridge.processKey(0xFF08, modifiers: 0) }
+                        for scalar in fix.replacement.unicodeScalars { _ = self.rimeBridge.processKey(Int32(scalar.value), modifiers: 0) }
+                        let probed = self.rimeBridge.fetchCandidates(8).filter(hasCJK)
+                        for _ in 0..<fix.replacement.count { _ = self.rimeBridge.processKey(0xFF08, modifiers: 0) }
+                        for scalar in originalSuffix.unicodeScalars { _ = self.rimeBridge.processKey(Int32(scalar.value), modifiers: 0) }
+                        corrected = probed
+                    }
+                    // 2) 无任何候选时的邻键探测
+                    else if snap.candidates.isEmpty, !(wasEmpty && skipFirst), let altCode = altAscii {
+                        _ = self.rimeBridge.processKey(0xFF08, modifiers: 0)
+                        _ = self.rimeBridge.processKey(Int32(altCode), modifiers: 0)
+                        let probed = self.rimeBridge.fetchCandidates(8).filter(hasCJK)
+                        _ = self.rimeBridge.processKey(0xFF08, modifiers: 0)
+                        _ = self.rimeBridge.processKey(Int32(ascii), modifiers: 0)
+                        corrected = probed
+                    }
+
+                    // 3) 中段孤立声母串纠错（如 tong yan g w w n ti -> tong yang wen ti -> 同样问题）
+                    let fragFixes = PinyinTouchCorrector.fragmentedClusterFixes(rawInput: rawNow, preeditText: snap.preeditText, skipFirstKey: skipFirst)
+                    if !fragFixes.isEmpty {
+                        let origToks = PinyinTouchCorrector.preeditTokens(snap.preeditText)
+                        let origSegs = origToks.count
+                        let origSingles = origToks.filter { $0.count == 1 }.count
+                        var bestGain = 0
+                        var bestWords: [String] = []
+                        for candRaw in fragFixes {
+                            let pSnap = probeFullRaw(candRaw, maxCount: 4)
+                            let newToks = PinyinTouchCorrector.preeditTokens(pSnap.preeditText)
+                            let segGain = origSegs - newToks.count
+                            let singleGain = origSingles - newToks.filter { $0.count == 1 }.count
+                            let cjkWords = pSnap.candidates.filter(hasCJK)
+                            if segGain >= 2 && singleGain >= 2 && !cjkWords.isEmpty {
+                                let score = segGain * 10 + singleGain
+                                if score > bestGain {
+                                    bestGain = score
+                                    bestWords = Array(cjkWords.prefix(2))
+                                }
+                            }
+                        }
+                        restoreOriginalRaw()
+                        promoted = bestWords
+                    }
+
+                    // 4) 孤立单韵母断层备选纠错（如 xu o ba -> zuo ba / cuo ba -> 做吧 / 错吧，仅作第 2 位起备选）
+                    if promoted.isEmpty {
+                        let vowelFixes = PinyinTouchCorrector.isolatedVowelFaultFixes(rawInput: rawNow, preeditText: snap.preeditText, skipFirstKey: skipFirst)
+                        if !vowelFixes.isEmpty {
+                            var collected: [String] = []
+                            for candRaw in vowelFixes {
+                                let pSnap = probeFullRaw(candRaw, maxCount: 3)
+                                if let topWord = pSnap.candidates.first(where: { hasCJK($0) && $0.count >= 2 }),
+                                   !collected.contains(topWord) {
+                                    collected.append(topWord)
+                                }
+                            }
+                            restoreOriginalRaw()
+                            secondary = collected
+                        }
+                    }
                 }
-                // 2) 无任何候选时的邻键探测：仅接受中文候选（避免 vr->vt/V2EX、vx->vc/VCD 英文误扰），并立即还原原键
-                else if caretAtEnd, snap.candidates.isEmpty, !(wasEmpty && skipFirst), let altCode = altAscii {
+
+                // 5) 单音节吞并分词探测（方案一：如 juanf / juanh 被吞为 juan 单字时，后台探测 juan'f 两字词插至第 2 位起）
+                if promoted.isEmpty,
+                   let splitInfo = PinyinTouchCorrector.swallowedSplitProbeInfo(rawInput: rawNow, preeditText: snap.preeditText, topCandidate: snap.candidates.first),
+                   let tailScalar = splitInfo.tailChar.unicodeScalars.first?.value {
                     _ = self.rimeBridge.processKey(0xFF08, modifiers: 0)
-                    _ = self.rimeBridge.processKey(Int32(altCode), modifiers: 0)
-                    let probed = self.rimeBridge.fetchCandidates(8).filter(hasCJK)
+                    _ = self.rimeBridge.processKey(0x27, modifiers: 0)
+                    _ = self.rimeBridge.processKey(Int32(tailScalar), modifiers: 0)
+                    let probed = self.rimeBridge.fetchCandidates(8).filter { hasCJK($0) && $0.count >= 2 }
                     _ = self.rimeBridge.processKey(0xFF08, modifiers: 0)
-                    _ = self.rimeBridge.processKey(Int32(ascii), modifiers: 0)
-                    corrected = probed
+                    _ = self.rimeBridge.processKey(0xFF08, modifiers: 0)
+                    _ = self.rimeBridge.processKey(Int32(tailScalar), modifiers: 0)
+                    if !probed.isEmpty {
+                        splitProbed = Array(probed.prefix(4))
+                        splitSpaced = splitInfo.spacedPinyin
+                    }
                 }
             }
 
             DispatchQueue.main.async {
                 guard self.isLatestGeneration(gen) else { return }
                 self.appliedGeneration = gen
-                self.applyRimeSnapshot(snap, correctedCandidates: corrected)
+                self.applyRimeSnapshot(
+                    snap,
+                    correctedCandidates: corrected,
+                    promotedCorrections: promoted,
+                    secondaryCorrections: secondary,
+                    splitProbeCandidates: splitProbed,
+                    splitProbeSpacedPinyin: splitSpaced
+                )
             }
         }
     }
@@ -4802,7 +5033,14 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     // MARK: - 主线程应用 Rime 快照 + 自动记忆自造词 + 联想
-    private func applyRimeSnapshot(_ snap: RimeSnapshot, correctedCandidates: [String] = []) {
+    private func applyRimeSnapshot(
+        _ snap: RimeSnapshot,
+        correctedCandidates: [String] = [],
+        promotedCorrections: [String] = [],
+        secondaryCorrections: [String] = [],
+        splitProbeCandidates: [String] = [],
+        splitProbeSpacedPinyin: String? = nil
+    ) {
         var committedWord: String? = nil
         let rawBeforeClear = activeCompositionRaw.isEmpty ? currentRawInput : activeCompositionRaw
 
@@ -4821,6 +5059,10 @@ final class CustomKeyboardViewController: UIInputViewController {
         currentRawInput = snap.rawInput
         currentRimeCandidates = snap.candidates
         currentCorrectedCandidates = correctedCandidates
+        currentPromotedCorrections = promotedCorrections
+        currentSecondaryCorrections = secondaryCorrections
+        currentSplitProbeCandidates = splitProbeCandidates
+        currentSplitProbeSpacedPinyin = splitProbeSpacedPinyin
 
         if !currentRawInput.isEmpty && (activeCompositionRaw.isEmpty || currentRawInput.count > activeCompositionRaw.count) {
             activeCompositionRaw = currentRawInput
@@ -4906,12 +5148,20 @@ final class CustomKeyboardViewController: UIInputViewController {
         let rimeHasCJK = currentRimeCandidates.contains { $0.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) } }
         for item in currentLexiconMatches where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
         for item in currentUserPhraseMatches where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
+        for item in currentPromotedCorrections where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
         if !rimeHasCJK {
             for item in currentCorrectedCandidates where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
         }
         for item in currentRimeCandidates where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
         if rimeHasCJK {
             for item in currentCorrectedCandidates where !blocked.contains(item) && isValidGlyph(item) && seen.insert(item).inserted { base.append(item) }
+        }
+
+        // 备选纠错（如 xu o ba -> 做吧/错吧）与单音节吞并分词探测（如 juanf -> 卷粉）统一插至第 2 位起，不抢占原首位
+        let secondaryBatch = (currentSecondaryCorrections + currentSplitProbeCandidates)
+            .filter { !blocked.contains($0) && isValidGlyph($0) && seen.insert($0).inserted }
+        if !secondaryBatch.isEmpty {
+            base.insert(contentsOf: secondaryBatch, at: min(1, base.count))
         }
 
         if !currentDynamicShortcuts.isEmpty {
@@ -4938,7 +5188,9 @@ final class CustomKeyboardViewController: UIInputViewController {
         syncMarkedTextToHost("", caret: 0)
         currentPreedit = ""; currentRawInput = ""
         currentLexiconMatches = []; currentUserPhraseMatches = []; currentDynamicShortcuts = []
-        currentRimeCandidates = []; currentCorrectedCandidates = []; currentEmojiMatches = []; displayCandidates = []
+        currentRimeCandidates = []; currentCorrectedCandidates = []; currentPromotedCorrections = []
+        currentSecondaryCorrections = []; currentSplitProbeCandidates = []; currentSplitProbeSpacedPinyin = nil
+        currentEmojiMatches = []; displayCandidates = []
         activeCompositionRaw = ""; activeCompositionSpaced = ""; activeSelectionSteps = 0
         if isCandidatesExpanded { setExpandedCandidates(false) }
         refreshTopBarState()
@@ -4978,16 +5230,25 @@ final class CustomKeyboardViewController: UIInputViewController {
 
         let selectedWord = displayCandidates[index]
         let inRimeList = currentRimeCandidates.contains(selectedWord)
+        let isSplitProbeWord = currentSplitProbeCandidates.contains(selectedWord)
         let isFrontOnly = !inRimeList && (currentLexiconMatches.contains(selectedWord)
             || currentUserPhraseMatches.contains(selectedWord)
+            || currentPromotedCorrections.contains(selectedWord)
+            || currentSecondaryCorrections.contains(selectedWord)
+            || isSplitProbeWord
             || currentCorrectedCandidates.contains(selectedWord)
             || currentDynamicShortcuts.contains(selectedWord)
             || currentEmojiMatches.contains(selectedWord))
 
         if isFrontOnly {
             let rawKey = activeCompositionRaw.isEmpty ? currentRawInput : activeCompositionRaw
-            if currentUserPhraseMatches.contains(selectedWord) && !isSecureField {
-                UserPhraseStore.shared.record(pinyin: rawKey, word: selectedWord)
+            if !isSecureField && !rawKey.isEmpty {
+                if isSplitProbeWord {
+                    // 方案一：点选过一次分词探测两字词（如 juanf -> 卷粉）即写入个人词库，后续再打直接记住并提权
+                    UserPhraseStore.shared.record(pinyin: rawKey, spacedPinyin: currentSplitProbeSpacedPinyin, word: selectedWord)
+                } else if currentUserPhraseMatches.contains(selectedWord) {
+                    UserPhraseStore.shared.record(pinyin: rawKey, word: selectedWord)
+                }
             }
             let gen = nextGeneration()
             rimeQueue.async { [weak self] in
