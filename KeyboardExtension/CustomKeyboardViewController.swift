@@ -3245,8 +3245,7 @@ private final class SwipeSymbolEditorOverlayView: UIView {
             let sym = KeyboardSettings.shared.swipeUpSymbol(for: letter) ?? "·"
             let isSel = (letter == selectedLetter)
             let attr = NSMutableAttributedString(
-                string: "\(sym)
-",
+                string: "\(sym)\n",
                 attributes: [.font: UIFont.systemFont(ofSize: 11, weight: .semibold),
                              .foregroundColor: isSel ? UIColor.white : UIColor.systemBlue]
             )
