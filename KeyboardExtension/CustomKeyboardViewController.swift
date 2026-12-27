@@ -24,6 +24,7 @@ final class KeyboardSettings {
         static let swipeUpSymbolEnabled = "com.custom.ime.swipeUpSymbolEnabled.v14"
         static let swipeUpSymbolMap = "com.custom.ime.swipeUpSymbolMap.v14"
         static let syllableCursorEnabled = "com.custom.ime.syllableCursorEnabled.v14"
+        static let filterRareExpandedChars = "com.custom.ime.filterRareExpandedChars.v15"
         static let undoCommitEnabled = "com.custom.ime.undoCommitEnabled"
         static let undoCommitTimeout = "com.custom.ime.undoCommitTimeout"
         static let cursorMoveSpeed = "com.custom.ime.cursorMoveSpeed"
@@ -144,6 +145,11 @@ final class KeyboardSettings {
     var syllableCursorEnabled: Bool {
         get { defaults.object(forKey: Key.syllableCursorEnabled) as? Bool ?? true }
         set { defaults.set(newValue, forKey: Key.syllableCursorEnabled) }
+    }
+    /// 展开面板过滤非本音/冷门古音偏音字（如 qi 下过滤 7/枝/揭/乾 等，默认开启）
+    var filterRareExpandedCharsEnabled: Bool {
+        get { defaults.object(forKey: Key.filterRareExpandedChars) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Key.filterRareExpandedChars) }
     }
 
     static let defaultSwipeUpSymbols: [String: String] = [
@@ -1452,7 +1458,75 @@ final class FirstStrokeLookup {
 
     func stroke(for word: String) -> Int? {
         guard word.count == 1, let ch = word.first else { return nil }
-        return map[ch]
+        if let exact = map[ch] { return exact }
+        return Self.kangxiBlockStroke(for: ch)
+    }
+
+    /// 基于 Unicode 基本区（U+4E00~U+9FA5）严格按康熙部首排序的特性，为未在精校表中的生僻字提供 O(1) 首笔画兜底
+    private static func kangxiBlockStroke(for ch: Character) -> Int? {
+        guard let v = ch.unicodeScalars.first?.value, (0x4E00...0x9FA5).contains(v) else { return nil }
+        switch v {
+        case 0x4EBA...0x513E: return 3 // 亻/人
+        case 0x51AB...0x51DF: return 4 // 冫
+        case 0x53E3...0x56D6: return 2 // 口
+        case 0x571F...0x58E9: return 1 // 土
+        case 0x5973...0x5B4F: return 5 // 女
+        case 0x5B50...0x5B7F: return 5 // 子
+        case 0x5B80...0x5BF7: return 4 // 宀
+        case 0x5C38...0x5C6E: return 5 // 尸
+        case 0x5C71...0x5DD9: return 2 // 山
+        case 0x5DFE...0x5E71: return 2 // 巾
+        case 0x5E7F...0x5EF3: return 4 // 广
+        case 0x5F13...0x5F4F: return 5 // 弓
+        case 0x5F73...0x5FC2: return 3 // 彳
+        case 0x5FC4...0x6207: return 4 // 忄/心
+        case 0x624E...0x652E: return 1 // 扌
+        case 0x65E5...0x66F7: return 2 // 日
+        case 0x6708...0x6727: return 3 // 月
+        case 0x6728...0x6B1F: return 1 // 木
+        case 0x6C3E...0x706A: return 4 // 氵
+        case 0x706B...0x7229: return 4 // 火
+        case 0x725B...0x72AA: return 3 // 牛/牜
+        case 0x72AD...0x737F: return 3 // 犭
+        case 0x7389...0x74DB: return 1 // 王/玉
+        case 0x7530...0x758A: return 2 // 田
+        case 0x7592...0x7675: return 4 // 疒
+        case 0x767D...0x76AB: return 3 // 白
+        case 0x76EE...0x77D7: return 2 // 目
+        case 0x77F3...0x7939: return 1 // 石
+        case 0x793A...0x79B7: return 4 // 礻/示
+        case 0x79BE...0x7A73: return 3 // 禾
+        case 0x7A74...0x7ACA: return 4 // 穴
+        case 0x7ACB...0x7AF8: return 4 // 立
+        case 0x7AF9...0x7C72: return 3 // 竹
+        case 0x7C73...0x7CF7: return 4 // 米
+        case 0x7CF8...0x7F35: return 5 // 糸/纟
+        case 0x7F8A...0x7FBC: return 4 // 羊
+        case 0x7FBD...0x7FFF: return 5 // 羽
+        case 0x8033...0x807E: return 1 // 耳
+        case 0x8089...0x81E2: return 3 // 肉/月旁
+        case 0x821F...0x826D: return 3 // 舟
+        case 0x8278...0x864C: return 1 // 艹
+        case 0x866B...0x883F: return 2 // 虫
+        case 0x8863...0x897E: return 4 // 衣/衤
+        case 0x8A00...0x8C36: return 4 // 言/讠
+        case 0x8C9D...0x8D63: return 2 // 貝/贝
+        case 0x8D70...0x8DB2: return 1 // 走
+        case 0x8DB3...0x8EAE: return 2 // 足
+        case 0x8ECA...0x8F9A: return 1 // 車/车
+        case 0x91D1...0x9576: return 3 // 金/钅
+        case 0x9580...0x95E7: return 2 // 繁体門
+        case 0x95E8...0x961D: return 4 // 简体门
+        case 0x961C...0x96B8: return 5 // 左阝
+        case 0x96E8...0x9751: return 1 // 雨
+        case 0x9769...0x97C9: return 1 // 革
+        case 0x98DF...0x9995: return 3 // 食/饣
+        case 0x99AC...0x9A6B: return 2 // 繁体馬
+        case 0x9A6C...0x9AA7: return 5 // 简体马
+        case 0x9B5A...0x9CE4: return 3 // 魚/鱼
+        case 0x9CE5...0x9E74: return 3 // 鳥/鸟
+        default: return nil
+        }
     }
 
     private func loadExternalTableIfPresent() {
@@ -1477,22 +1551,93 @@ final class FirstStrokeLookup {
         ]
         map.reserveCapacity(2593)
         for (code, chars) in groups { for ch in chars { map[ch] = code } }
+        let extraOverrides: [(Int, String)] = [
+            (1, "欹乾綦碁耆颀荠"),
+            (2, "豈"),
+            (3, "憩炁俟"),
+            (4, "柒麒齊啟綮")
+        ]
+        for (code, chars) in extraOverrides { for ch in chars { map[ch] = code } }
     }
 }
 
-// MARK: - 汉字声调查询（1=一声 2=二声 3=三声 4=四声；内置高频同音字表 + 支持 SharedSupport/char_tones.txt 全量覆盖）
+// MARK: - 汉字声调与读音查询（iOS 原生 CFStringTransform 离线覆盖全 20,902+ 汉字 + 常见多音字按当前拼音精准覆写 + 缓存）
 final class CharToneLookup {
     static let shared = CharToneLookup()
-    private var map: [Character: Int] = [:]
+    private var externalMap: [Character: Int] = [:]
+    private var cache: [Character: (base: String, tone: Int)] = [:]
+    private let lock = NSLock()
+
+    /// 高频多音字按当前输入拼音的精准声调覆写表（避免 CFStringTransform 只返回主读音导致多音字归类偏差）
+    private static let polyphoneOverrides: [String: [Character: Int]] = [
+        "qi": ["期": 1, "栖": 1, "缉": 1, "蹊": 1, "其": 2, "奇": 2, "齐": 2, "骑": 2, "耆": 2, "俟": 2, "荠": 2, "起": 3, "稽": 3, "绮": 3, "气": 4, "契": 4, "亟": 4],
+        "ji": ["奇": 1, "期": 1, "缉": 1, "稽": 1, "给": 3, "系": 4, "济": 4, "齐": 4, "亟": 2],
+        "xing": ["行": 2, "兴": 1, "省": 3],
+        "hang": ["行": 2],
+        "chang": ["长": 2, "场": 3],
+        "zhang": ["长": 3, "涨": 3],
+        "chong": ["重": 2],
+        "zhong": ["重": 4, "中": 1, "种": 3],
+        "le": ["乐": 4, "了": 4],
+        "yue": ["乐": 4],
+        "de": ["得": 2, "地": 4],
+        "dei": ["得": 3],
+        "di": ["地": 4, "的": 4],
+        "he": ["和": 2],
+        "huo": ["和": 2],
+        "wei": ["为": 4],
+        "fa": ["发": 1],
+        "shu": ["数": 4],
+        "chao": ["朝": 2],
+        "zhao": ["朝": 1, "着": 2],
+        "zhe": ["着": 2],
+        "tiao": ["调": 2],
+        "diao": ["调": 4],
+        "jue": ["觉": 2, "角": 2],
+        "jiao": ["觉": 4, "教": 4, "角": 3],
+        "hai": ["还": 2],
+        "huan": ["还": 2],
+        "cha": ["差": 4],
+        "chai": ["差": 1],
+        "chuan": ["传": 2],
+        "zhuan": ["传": 4, "转": 3],
+        "dou": ["都": 1],
+        "du": ["都": 1, "度": 4],
+        "hao": ["好": 3],
+        "kong": ["空": 1],
+        "luo": ["落": 4],
+        "la": ["落": 4],
+        "mei": ["没": 2],
+        "mo": ["没": 4, "模": 2],
+        "mu": ["模": 2],
+        "nan": ["难": 2],
+        "ning": ["宁": 2],
+        "qiang": ["强": 2],
+        "qie": ["切": 1, "契": 4],
+        "qu": ["曲": 1],
+        "san": ["散": 4],
+        "shao": ["少": 3],
+        "sheng": ["省": 3, "盛": 4],
+        "cheng": ["盛": 2, "称": 1],
+        "shuo": ["说": 1],
+        "si": ["似": 4, "俟": 4],
+        "shi": ["似": 4, "匙": 2],
+        "xi": ["系": 4, "栖": 1],
+        "xiang": ["相": 1, "降": 2],
+        "jiang": ["降": 4, "强": 4],
+        "xue": ["血": 4],
+        "xie": ["血": 3, "解": 4],
+        "ying": ["应": 1],
+        "zai": ["载": 4],
+        "zang": ["藏": 4, "脏": 1],
+        "cang": ["藏": 2],
+        "zhi": ["只": 3],
+        "gan": ["干": 1, "乾": 1],
+        "qian": ["乾": 2]
+    ]
 
     private init() {
-        loadStarterTable()
         loadExternalTableIfPresent()
-    }
-
-    func tone(for word: String) -> Int? {
-        guard word.count == 1, let ch = word.first else { return nil }
-        return map[ch]
     }
 
     private func loadExternalTableIfPresent() {
@@ -1502,22 +1647,114 @@ final class CharToneLookup {
         for line in content.split(whereSeparator: \.isNewline) {
             let parts = line.split(separator: " ")
             if parts.count >= 2, let ch = parts[0].first, let code = Int(parts[1]), (1...4).contains(code) {
-                map[ch] = code
+                externalMap[ch] = code
             }
         }
     }
 
-    private func loadStarterTable() {
-        let groups: [(Int, String)] = [
-            (1, "一衣医依伊揖壹师诗施湿失狮机鸡基击积肌激绩奇七期欺妻漆戚凄居拘驹区趋躯西希稀吸息悉惜溪熙梯踢批披低滴知之支枝织肢脂芝资咨姿滋丝思私司斯撕乌污屋巫诬夫敷肤孵呼乎忽灰挥辉徽追锥推吹炊维威微危飞非菲啡咖啡高膏糕交焦胶郊浇教包胞抱抛泡刀叨涛滔掏猫捞标飙飘挑天添偏篇边编鞭先仙鲜纤尖坚间兼煎肩监千迁签谦铅牵烟淹咽燕安氨庵般搬班斑颁刊堪看餐参单丹担耽担甘干肝杆三山删衫关官观冠欢翻番帆弯湾汪方芳妨帮邦当光刚钢纲江姜将疆腔香乡箱襄张章彰昌倡商伤汤康仓苍桑装庄窗双霜听厅丁盯钉冰兵星兴猩轻倾清青氢精经京惊晶睛英鹰应婴樱中忠终钟充冲东冬通工功公攻宫弓供风丰封峰锋蜂空松宗综踪翁优忧幽悠周舟洲州抽收修羞休丘秋区多都桌捉说缩窝坡波拨摸科棵哥歌割喝车奢遮"),
-            (2, "移宜疑仪姨遗夷颐十时石实食识拾蚀及急级极集吉疾籍辑其奇齐棋旗祈骑岐歧琪祈局菊橘渠习席袭媳昔惜题提啼蹄皮疲脾啤笛敌迪狄直值职植殖执侄质杂砸词辞瓷慈磁兹无吴吾梧五扶浮符福服幅伏拂湖胡狐弧壶核盒合和何河荷禾回会肥微为维违围唯惟苇唯危随谁垂锤推来雷劳牢聊辽条调逃桃淘毛矛茅豪毫壕曹槽槽桥乔侨瞧苗描瓢谈坛弹潭痰含寒韩函涵兰蓝拦栏篮男难南盘瞒残蚕然燃连联怜莲眠绵年粘研延严言炎沿盐前钱潜浅田填甜咸贤闲弦嫌衔全泉权拳团圆原源元园员援缘还环凡烦繁翻完玩顽王亡芒忙盲房防妨长常尝肠偿场唐堂糖塘航行杭降祥详墙强阳杨羊洋扬央藏床黄皇凰煌狂明名鸣铭盟平评坪瓶屏凭停亭庭廷宁凝零龄灵凌陵林临邻淋银吟民贫频勤琴禽秦群裙寻巡旬纯唇存层曾能腾疼恒衡成城诚承呈程乘惩绳从丛崇虫重崇龙隆笼农浓容荣融熔红鸿洪宏弘同童铜桐瞳穷雄熊游油邮由尤犹犹求球秋牛流留刘硫柔揉头投楼谋仇愁筹绸稠夺国活博搏伯驳泊薄佛磨膜模魔婆罗逻螺鹅俄额德得则责泽择折哲辙舌蛇"),
-            (3, "以已椅蚁倚乙使史始矢屎驶己几挤脊给起启企岂杞举矩咀取娶曲洗喜徙铣体抵底纸只指旨止址趾子紫仔籽死五午武舞伍侮府俯辅抚腐斧父苦虎浒火伙水美每尾伟委伪萎苇轨鬼诡毁悔嘴腿老脑恼倒岛导祷早澡草炒吵烤考宝保饱堡跑表秒渺巧悄小晓少扫好号咬搞稿找爪板版版反返晚碗挽款管馆满暖短卵软简减检捡碱剪典点演掩眼远演险显浅遣选犬卷转展斩产铲闪感敢赶砍喊惨伞懒散胆览揽毯坦罕满本粉稳准损笋滚狠恳肯很忍紧谨锦仅尽引隐饮影颖顶鼎井警景境颈静请醒省整冷等猛捧宠勇永涌拥总肿种懂孔恐统桶筒董拢笼哄拱友有右诱久九酒纠韭柳扭纽朽丑手首守受口偶藕狗苟否走斗抖陡某火伙果裹躲朵锁所左坐妥我可渴扯者惹舍写且姐解野也冶"),
-            (4, "意易义议异艺亿益译翼疫忆亦抑逸毅是事市世式示视试室势适释饰逝誓嗜记计季既寄技际纪继剂济忌寂绩气器弃汽砌契泣迄巨句具剧拒据聚距惧趣去系细戏隙替剃屁媲第弟递地帝蒂制质治置致志智至秩窒滞自字次刺赐四寺似饲肆伺误物务悟雾戊勿恶副复付负附富妇父腹赴护户互户沪户户货祸获或惑会惠慧汇绘汇悔贿位味卫未胃畏慰喂纬对队兑退脆翠碎岁税睡最罪醉桂贵跪柜费废肺吠沸妹魅昧备背倍贝辈配佩沛内累泪类擂到道倒盗导悼报抱暴爆豹泡炮套冒帽茂貌貌浩号耗好叫教较觉校轿笑效孝校照罩兆召造燥噪躁灶少绍哨闹貌票漂跳调料廖妙庙要耀药奥傲靠告考到看干汉汗旱焊岸按案暗办半伴扮盼判叛慢漫蔓赞暂散蛋但弹淡诞旦站占战栈颤湛扇善膳擅算蒜换唤焕患幻贯惯灌观馆罐乱段断锻缎判盼万腕范犯饭贩泛建见件健剑渐舰鉴践箭面电店殿垫奠念练炼恋链变便遍辩辨片骗线现限宪县献陷腺燕厌宴验艳劝券倦院愿怨远传转赚穿串喘算万放访防仿棒傍胖浪朗亮量辆谅让唱倡畅尚上账胀障丈仗杖样养氧像向象项巷相忘望旺妄壮状撞创窗光逛逛况矿框旷抗亢当档荡汤烫趟钢杠藏葬脏放定订顶听净静镜竞敬境径劲精命明性姓幸兴应映硬并病柄聘令另庆轻情进近尽劲禁晋浸信印运韵孕晕训迅讯逊俊峻郡顺瞬润闰论嫩困寸顿盾钝盾阵振镇震镇政正证症郑挣剩胜圣盛称秤乘梦孟蹦碰泵奉凤缝讽动冻洞栋懂共供贡控空送宋诵颂痛通统众重种中仲用佣纵综总右又幼诱友佑救究旧就舅究就秀绣袖锈臭兽售寿受授瘦瘦透漏陋够购构垢扣寇豆斗逗窦读毒独度渡杜肚怒路露录陆鹿碌绿虑律率滤率树数竖束述术素诉速宿塑肃注住柱助驻祝铸著筑煮处触畜蓄去趣巨句做作坐座错措挫过果货祸破迫魄落洛络乐诺弱若默墨陌莫漠抹末沫色涩射设涉社摄舍热撤彻册测策侧特课刻克客咳恶饿扼额鹤贺赫格各隔阁个")
-        ]
-        map.reserveCapacity(1400)
-        for (code, chars) in groups {
-            for ch in chars { map[ch] = code }
+    static func isCJKChar(_ text: String) -> Bool {
+        guard text.count == 1, let v = text.unicodeScalars.first?.value else { return false }
+        return (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v)
+    }
+
+    private func mandarinInfo(for ch: Character) -> (base: String, tone: Int)? {
+        lock.lock()
+        if let cached = cache[ch] {
+            lock.unlock()
+            return cached
         }
+        lock.unlock()
+
+        let mutable = NSMutableString(string: String(ch)) as CFMutableString
+        guard CFStringTransform(mutable, nil, kCFStringTransformMandarinLatin, false) else { return nil }
+        let latin = (mutable as String).lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !latin.isEmpty else { return nil }
+
+        var tone = 0
+        var base = ""
+        base.reserveCapacity(latin.count)
+        for c in latin {
+            switch c {
+            case "ā": tone = 1; base.append("a")
+            case "á": tone = 2; base.append("a")
+            case "ǎ": tone = 3; base.append("a")
+            case "à": tone = 4; base.append("a")
+            case "ē": tone = 1; base.append("e")
+            case "é": tone = 2; base.append("e")
+            case "ě": tone = 3; base.append("e")
+            case "è": tone = 4; base.append("e")
+            case "ī": tone = 1; base.append("i")
+            case "í": tone = 2; base.append("i")
+            case "ǐ": tone = 3; base.append("i")
+            case "ì": tone = 4; base.append("i")
+            case "ō": tone = 1; base.append("o")
+            case "ó": tone = 2; base.append("o")
+            case "ǒ": tone = 3; base.append("o")
+            case "ò": tone = 4; base.append("o")
+            case "ū": tone = 1; base.append("u")
+            case "ú": tone = 2; base.append("u")
+            case "ǔ": tone = 3; base.append("u")
+            case "ù": tone = 4; base.append("u")
+            case "ǖ": tone = 1; base.append("v")
+            case "ǘ": tone = 2; base.append("v")
+            case "ǚ": tone = 3; base.append("v")
+            case "ǜ": tone = 4; base.append("v")
+            case "ü": base.append("v")
+            default:
+                if c.isASCII && c.isLetter { base.append(c) }
+            }
+        }
+        guard !base.isEmpty else { return nil }
+        let info = (base: base, tone: tone)
+        lock.lock()
+        if cache.count > 4000 { cache.removeAll(keepingCapacity: true) }
+        cache[ch] = info
+        lock.unlock()
+        return info
+    }
+
+    private func normalizedBase(_ s: String) -> String {
+        let lower = s.lowercased()
+        // 统一处理 j/q/x/y 后的 u 与 v，以及常见模糊音比较
+        return lower.replacingOccurrences(of: "ü", with: "v")
+    }
+
+    /// 判断单字在当前单音节输入下是否属于有效本音（过滤 7、枝/揭/乾/瀑 等非本音或极冷门古音假阳性）
+    func matchesSyllable(_ word: String, expectedPinyin: String?) -> Bool {
+        guard Self.isCJKChar(word), let ch = word.first else { return false }
+        guard let expected = expectedPinyin?.lowercased(), expected.count >= 1, expected.allSatisfy({ $0.isASCII && $0.isLetter }) else {
+            return true
+        }
+        if Self.polyphoneOverrides[expected]?[ch] != nil { return true }
+        guard let info = mandarinInfo(for: ch) else { return true }
+        let b = normalizedBase(info.base)
+        let e = normalizedBase(expected)
+        if b == e { return true }
+        // 简拼单字母（如只打了 q）时放行同声母开头字
+        if e.count == 1 && b.hasPrefix(e) { return true }
+        // 兼容 lv/lu, nv/nu 互转
+        if b.replacingOccurrences(of: "v", with: "u") == e.replacingOccurrences(of: "v", with: "u") { return true }
+        return false
+    }
+
+    func tone(for word: String, expectedPinyin: String? = nil) -> Int? {
+        guard Self.isCJKChar(word), let ch = word.first else { return nil }
+        if let expected = expectedPinyin?.lowercased(), !expected.isEmpty {
+            if let ov = Self.polyphoneOverrides[expected]?[ch] { return ov }
+        }
+        if let ext = externalMap[ch] { return ext }
+        guard let info = mandarinInfo(for: ch), (1...4).contains(info.tone) else { return nil }
+        if let expected = expectedPinyin?.lowercased(), expected.count >= 2 {
+            // 若当前为单音节，且该字主读音与当前拼音不符，则不混入该声调分组（避免 qi 一声出现 枝）
+            if !matchesSyllable(word, expectedPinyin: expected) { return nil }
+        }
+        return info.tone
+    }
+
+    func clearCache() {
+        lock.lock()
+        cache.removeAll(keepingCapacity: false)
+        lock.unlock()
     }
 }
 
@@ -2642,6 +2879,7 @@ private final class ExpandedCandidateView: UIView, UIGestureRecognizerDelegate {
     var onNeedMoreCandidates: (() -> Void)?
 
     private var allItems: [(index: Int, text: String)] = []
+    private var activeSyllable: String? = nil
     private var singleCharOnly = false
     private var selectedStroke: Int? = nil
     private var selectedTone: Int? = nil
@@ -2753,10 +2991,11 @@ private final class ExpandedCandidateView: UIView, UIGestureRecognizerDelegate {
         btn.addTarget(self, action: action, for: .touchUpInside)
     }
 
-    func update(candidates: [String], resetFilter: Bool = false, preserveOffset: Bool = false) {
+    func update(candidates: [String], activeSyllable: String? = nil, resetFilter: Bool = false, preserveOffset: Bool = false) {
         let savedOffset = preserveOffset ? offsetY : 0
         scroller.stop()
         allItems = candidates.enumerated().map { ($0.offset, $0.element) }
+        self.activeSyllable = activeSyllable
         if resetFilter {
             singleCharOnly = false
             selectedStroke = nil
@@ -2767,15 +3006,27 @@ private final class ExpandedCandidateView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func filteredItems() -> [(index: Int, text: String)] {
+        let filterRare = KeyboardSettings.shared.filterRareExpandedCharsEnabled
+        let syl = activeSyllable
+        let isSingleSyl = (syl != nil && !(syl!.isEmpty))
+
         if selectedStroke == nil && selectedTone == nil && !singleCharOnly {
-            return allItems
+            guard filterRare && isSingleSyl else { return allItems }
+            return allItems.filter { item in
+                if item.text.count > 1 { return true }
+                // 单音节展开态过滤非汉字（如数字 7）与非本音冷门古音字（如 qi 下的 枝/揭/乾/瀑）
+                return CharToneLookup.shared.matchesSyllable(item.text, expectedPinyin: syl)
+            }
         }
         return allItems.filter { item in
-            guard item.text.count == 1 else { return false }
+            guard CharToneLookup.isCJKChar(item.text) else { return false }
+            if filterRare && isSingleSyl && !CharToneLookup.shared.matchesSyllable(item.text, expectedPinyin: syl) {
+                return false
+            }
             if let stroke = selectedStroke, FirstStrokeLookup.shared.stroke(for: item.text) != stroke {
                 return false
             }
-            if let tone = selectedTone, CharToneLookup.shared.tone(for: item.text) != tone {
+            if let tone = selectedTone, CharToneLookup.shared.tone(for: item.text, expectedPinyin: syl) != tone {
                 return false
             }
             return true
@@ -3561,6 +3812,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         GlyphRenderabilityFilter.shared.clearCache()
+        CharToneLookup.shared.clearCache()
         candidateBar.clearCache()
         UserPhraseStore.shared.flushToDisk()
         NextWordPredictor.shared.flushToDisk()
@@ -4065,7 +4317,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         rebuildDisplayCandidates()
         refreshTopBarState()
         if isCandidatesExpanded {
-            expandedCandidateView.update(candidates: displayCandidates, resetFilter: false)
+            expandedCandidateView.update(candidates: displayCandidates, activeSyllable: currentSingleSyllableForExpanded(), resetFilter: false)
         }
     }
 
@@ -4188,6 +4440,14 @@ final class CustomKeyboardViewController: UIInputViewController {
         setExpandedCandidates(!isCandidatesExpanded)
     }
 
+    private func currentSingleSyllableForExpanded() -> String? {
+        let toks = PinyinTouchCorrector.preeditTokens(currentPreedit)
+        if toks.count == 1 && toks[0].count >= 1 && toks[0].count <= 6 {
+            return toks[0]
+        }
+        return nil
+    }
+
     private func setExpandedCandidates(_ expanded: Bool) {
         isCandidatesExpanded = expanded
         candidateBar.setExpanded(expanded)
@@ -4212,7 +4472,7 @@ final class CustomKeyboardViewController: UIInputViewController {
                     self.currentRawInput = snap.rawInput
                     self.currentRimeCandidates = snap.candidates
                     self.rebuildDisplayCandidates()
-                    self.expandedCandidateView.update(candidates: self.displayCandidates, resetFilter: true)
+                    self.expandedCandidateView.update(candidates: self.displayCandidates, activeSyllable: self.currentSingleSyllableForExpanded(), resetFilter: true)
                 }
             }
         } else {
@@ -4240,7 +4500,7 @@ final class CustomKeyboardViewController: UIInputViewController {
                 if snap.candidates.count > self.currentRimeCandidates.count {
                     self.currentRimeCandidates = snap.candidates
                     self.rebuildDisplayCandidates()
-                    self.expandedCandidateView.update(candidates: self.displayCandidates, resetFilter: false, preserveOffset: true)
+                    self.expandedCandidateView.update(candidates: self.displayCandidates, activeSyllable: self.currentSingleSyllableForExpanded(), resetFilter: false, preserveOffset: true)
                 }
             }
         }
@@ -4886,32 +5146,39 @@ final class CustomKeyboardViewController: UIInputViewController {
             guard let self = self else { return }
             if self.rimeBridge.isComposing() {
                 var effectiveSteps = steps
-                // 整音节粗调（底行全宽区域）：按 preedit 空格边界整节跳动；进入字母区精调或单音节时自动逐字母微调
+                // 整音节粗调（底行全宽区域）：按 preedit 空格边界定位，并剔除空格仅按真实字母数换算给 RimeBridge.moveCaret（杜绝跨空格多跳错位）
                 if useSyllableStep {
                     let curSnap = self.rimeBridge.fetchSnapshot(1)
                     let pre = curSnap.preeditText
-                    let caret = curSnap.caretPosition
                     let utf16Arr = Array(pre.utf16)
+                    let caret = max(0, min(curSnap.caretPosition, utf16Arr.count))
                     if utf16Arr.contains(32) { // ASCII space
                         var pos = caret
                         let repeatCount = min(4, abs(steps))
                         if steps < 0 {
                             for _ in 0..<repeatCount {
                                 guard pos > 0 else { break }
-                                pos -= 1
                                 while pos > 0 && utf16Arr[pos - 1] == 32 { pos -= 1 }
                                 while pos > 0 && utf16Arr[pos - 1] != 32 { pos -= 1 }
                             }
-                            effectiveSteps = pos - caret
+                            let rawDelta = utf16Arr[pos..<caret].reduce(0) { $0 + ($1 == 32 ? 0 : 1) }
+                            effectiveSteps = -rawDelta
                         } else {
                             for _ in 0..<repeatCount {
                                 guard pos < utf16Arr.count else { break }
                                 while pos < utf16Arr.count && utf16Arr[pos] == 32 { pos += 1 }
                                 while pos < utf16Arr.count && utf16Arr[pos] != 32 { pos += 1 }
                             }
-                            effectiveSteps = pos - caret
+                            let rawDelta = utf16Arr[caret..<pos].reduce(0) { $0 + ($1 == 32 ? 0 : 1) }
+                            effectiveSteps = rawDelta
                         }
                     }
+                }
+                if effectiveSteps == 0 {
+                    DispatchQueue.main.async {
+                        if self.isLatestGeneration(gen) { self.appliedGeneration = gen }
+                    }
+                    return
                 }
                 // 使用 RimeBridge.moveCaret(byOffset:) 严格钳制在 [0, totalLen]，彻底禁止右滑越界绕回开头
                 let moved = self.rimeBridge.moveCaret(byOffset: effectiveSteps)
@@ -5869,7 +6136,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             currentNextWordSuggestions = []
             syncMarkedTextToHost(currentPreedit, caret: snap.caretPosition)
             if isCandidatesExpanded {
-                expandedCandidateView.update(candidates: displayCandidates, resetFilter: false)
+                expandedCandidateView.update(candidates: displayCandidates, activeSyllable: currentSingleSyllableForExpanded(), resetFilter: false)
             }
         }
 
@@ -5959,14 +6226,15 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
 
         // 上下文 Bigram 轻量提权：若前文 8 秒内刚上屏的词对当前 Rime 前 8 候选有强搭配，温和前移至第 1~2 位
-        if !isSecureField && !isEnglishMode && settings.nextWordPredictionEnabled
+        if base.count >= 2
+            && !isSecureField && !isEnglishMode && settings.nextWordPredictionEnabled
             && !lastCommittedWordForBigram.isEmpty
             && (CACurrentMediaTime() - lastCommittedTimeForBigram) <= 8.0
             && currentLexiconMatches.isEmpty && currentUserPhraseMatches.isEmpty && currentPromotedCorrections.isEmpty {
             let ctxPreds = NextWordPredictor.shared.predictions(after: lastCommittedWordForBigram)
             if !ctxPreds.isEmpty {
                 let searchLimit = min(8, base.count)
-                if let hitIdx = (1..<searchLimit).first(where: { ctxPreds.contains(base[$0]) }) {
+                if searchLimit > 1, let hitIdx = (1..<searchLimit).first(where: { ctxPreds.contains(base[$0]) }) {
                     let word = base.remove(at: hitIdx)
                     base.insert(word, at: 0)
                 }
@@ -6392,6 +6660,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
         // 拼写态音节级光标步进开关
         stack.addArrangedSubview(makeToggleRow("拼写态空格按音节步进移光标", isOn: settings.syllableCursorEnabled, action: #selector(toggleSyllableCursor(_:))).row)
+        stack.addArrangedSubview(makeToggleRow("展开面板过滤非本音/偏音字", isOn: settings.filterRareExpandedCharsEnabled, action: #selector(toggleFilterRareExpandedChars(_:))).row)
 
         // 按键音效三段式选择（原生同步 100% 对齐系统音量与原生键音）
         let soundRow = UIStackView()
@@ -6628,6 +6897,10 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     @objc private func toggleSyllableCursor(_ sender: UISwitch) {
         settings.syllableCursorEnabled = sender.isOn
+    }
+
+    @objc private func toggleFilterRareExpandedChars(_ sender: UISwitch) {
+        settings.filterRareExpandedCharsEnabled = sender.isOn
     }
 
     @objc private func changeKeySoundMode(_ sender: UISegmentedControl) {
