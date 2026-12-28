@@ -6156,10 +6156,6 @@ final class CustomKeyboardViewController: UIInputViewController {
             let hasCJK: (String) -> Bool = { word in
                 word.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
             }
-
-            let hasCJK: (String) -> Bool = { word in
-                word.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
-            }
             let hasSelectedChinesePrefix = snap.preeditText.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
             let origToks = PinyinTouchCorrector.preeditTokens(snap.preeditText)
             let unconfirmedTail = origToks.joined()
@@ -6543,7 +6539,12 @@ final class CustomKeyboardViewController: UIInputViewController {
         rimeQueue.async { [weak self] in
             guard let self = self else { return }
             if self.rimeBridge.isComposing() {
-                let raw = (self.rimeBridge.rawInput() ?? self.rimeBridge.preeditText() ?? "").replacingOccurrences(of: " ", with: "")
+                // 若已选定前半句汉字（如「蓝黄iphone」），优先取 preeditText 保留前半句汉字 + 后半段原英文
+                let pre = self.rimeBridge.preeditText() ?? ""
+                let hasPreCJK = pre.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+                let raw = (hasPreCJK ? pre : (self.rimeBridge.rawInput() ?? pre))
+                    .replacingOccurrences(of: " ", with: "")
+                    .replacingOccurrences(of: "'", with: "")
                 self.rimeBridge.clearComposition()
                 DispatchQueue.main.async {
                     guard self.isLatestGeneration(gen) else { return }
@@ -6855,7 +6856,6 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
 
         activeCompositionRaw = ""; activeCompositionSpaced = ""; activeSelectionSteps = 0
-        touchEvidences.removeAll()
         touchEvidences.removeAll()
     }
 
