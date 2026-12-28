@@ -41,6 +41,9 @@ workflows:
           sed -i '' 's/name: 白霜拼音/name: 白霜拼音（模糊音）/g' KeyboardExtension/SharedSupport/rime_frost_fuzzy.schema.yaml
 
           cp rime_configs/*.yaml KeyboardExtension/SharedSupport/
+          if ls rime_configs/*.txt 1> /dev/null 2>&1; then
+            cp -f rime_configs/*.txt KeyboardExtension/SharedSupport/
+          fi
 
           curl -L https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram \
             -o KeyboardExtension/SharedSupport/wanxiang-lts-zh-hans.gram
@@ -138,6 +141,9 @@ workflows:
           EXT_EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" /tmp/ext_info.plist)
           test -n "$EXT_EXEC"
           test -s "$EXT_APPEX/$EXT_EXEC"
+
+          test -s "$EXT_APPEX/SharedSupport/emoji.txt"
+          ls -lh "$EXT_APPEX/SharedSupport/emoji.txt"
 
           OPEN_ACCESS=$(/usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionAttributes:RequestsOpenAccess" /tmp/ext_info.plist)
           echo "RequestsOpenAccess: $OPEN_ACCESS"
