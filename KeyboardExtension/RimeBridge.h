@@ -14,6 +14,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (instancetype)shared;
 - (void)startWithSharedDataDir:(NSString *)sharedDir userDataDir:(NSString *)userDir;
+- (void)finalizeForExternalSync;
+- (void)ensureStartedIfNeeded;
 - (BOOL)redeployWithSchema:(NSString *)schemaId;
 - (void)syncUserData;
 - (BOOL)selectSchema:(NSString *)schemaId;
