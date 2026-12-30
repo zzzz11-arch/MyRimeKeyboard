@@ -1,13 +1,88 @@
 #import "RimeBridge.h"
 #include <rime_api.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <string.h>
+
+static CFStringRef const kMyRimeSyncWillStartNotification =
+    CFSTR("com.myrimekeyboard.userdb.sync.willStart");
+static CFStringRef const kMyRimeSyncDidFinishNotification =
+    CFSTR("com.myrimekeyboard.userdb.sync.didFinish");
+
+namespace {
+
+class ScopedRimeContext {
+public:
+    explicit ScopedRimeContext(RimeApi *api) : api_(api) {
+        RIME_STRUCT_INIT(RimeContext, ctx_);
+    }
+    ~ScopedRimeContext() {
+        if (api_ && acquired_) { api_->free_context(&ctx_); }
+    }
+    ScopedRimeContext(const ScopedRimeContext &) = delete;
+    ScopedRimeContext &operator=(const ScopedRimeContext &) = delete;
+
+    bool fetch(RimeSessionId sid) {
+        if (!api_ || !sid) return false;
+        acquired_ = (api_->get_context(sid, &ctx_) == True);
+        return acquired_;
+    }
+    const RimeContext &get() const { return ctx_; }
+
+private:
+    RimeApi *api_ = nullptr;
+    RimeContext ctx_{};
+    bool acquired_ = false;
+};
+
+class ScopedRimeCommit {
+public:
+    explicit ScopedRimeCommit(RimeApi *api) : api_(api) {
+        RIME_STRUCT_INIT(RimeCommit, commit_);
+    }
+    ~ScopedRimeCommit() {
+        if (api_ && acquired_) { api_->free_commit(&commit_); }
+    }
+    ScopedRimeCommit(const ScopedRimeCommit &) = delete;
+    ScopedRimeCommit &operator=(const ScopedRimeCommit &) = delete;
+
+    bool fetch(RimeSessionId sid) {
+        if (!api_ || !sid) return false;
+        acquired_ = (api_->get_commit(sid, &commit_) == True);
+        return acquired_;
+    }
+    const RimeCommit &get() const { return commit_; }
+
+private:
+    RimeApi *api_ = nullptr;
+    RimeCommit commit_{};
+    bool acquired_ = false;
+};
+
+} // namespace
 
 @interface RimeBridge ()
 @property (nonatomic, assign) RimeSessionId sessionId;
 @property (nonatomic, assign) BOOL started;
 @property (nonatomic, assign) BOOL setupDone;
+@property (nonatomic, assign) BOOL pausedForExternalSync;
 @property (nonatomic, copy) NSString *savedSharedDir;
 @property (nonatomic, copy) NSString *savedUserDir;
+@property (nonatomic, copy) NSString *activeSchemaId;
 @end
+
+static void MyRimeDarwinCallback(CFNotificationCenterRef center,
+                                 void *observer,
+                                 CFNotificationName name,
+                                 const void *object,
+                                 CFDictionaryRef userInfo) {
+    RimeBridge *bridge = (__bridge RimeBridge *)observer;
+    if (!bridge || !name) { return; }
+    if (CFStringCompare(name, kMyRimeSyncWillStartNotification, 0) == kCFCompareEqualTo) {
+        [bridge finalizeForExternalSync];
+    } else if (CFStringCompare(name, kMyRimeSyncDidFinishNotification, 0) == kCFCompareEqualTo) {
+        bridge.pausedForExternalSync = NO;
+    }
+}
 
 @implementation RimeBridge
 
@@ -20,20 +95,44 @@
     return instance;
 }
 
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
+        CFNotificationCenterAddObserver(center,
+                                        (__bridge const void *)self,
+                                        MyRimeDarwinCallback,
+                                        kMyRimeSyncWillStartNotification,
+                                        NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(center,
+                                        (__bridge const void *)self,
+                                        MyRimeDarwinCallback,
+                                        kMyRimeSyncDidFinishNotification,
+                                        NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+    }
+    return self;
+}
+
+- (void)dealloc {
+    CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                            (__bridge const void *)self);
+}
+
 - (void)startWithSharedDataDir:(NSString *)sharedDir userDataDir:(NSString *)userDir {
+    self.savedSharedDir = sharedDir;
+    self.savedUserDir = userDir;
     if (self.started) { return; }
     RimeApi *api = rime_get_api();
     if (!api) { return; }
-
-    self.savedSharedDir = sharedDir;
-    self.savedUserDir = userDir;
 
     RIME_STRUCT(RimeTraits, traits);
     traits.shared_data_dir = sharedDir.UTF8String;
     traits.user_data_dir = userDir.UTF8String;
     traits.distribution_name = "MyRimeKeyboard";
     traits.distribution_code_name = "MyRimeKeyboard";
-    traits.distribution_version = "1.3";
+    traits.distribution_version = "1.7";
     traits.app_name = "rime.ios.custom";
 
     if (!self.setupDone) {
@@ -43,6 +142,32 @@
     api->initialize(&traits);
     self.sessionId = api->create_session();
     self.started = YES;
+    self.pausedForExternalSync = NO;
+}
+
+/// 宿主 App 执行 userdb.txt 同步前释放 LevelDB 独占文件锁，避免跨进程库损坏
+- (void)finalizeForExternalSync {
+    self.pausedForExternalSync = YES;
+    RimeApi *api = rime_get_api();
+    if (!api) { return; }
+    if (self.sessionId) {
+        api->clear_composition(self.sessionId);
+        api->destroy_session(self.sessionId);
+        self.sessionId = 0;
+    }
+    if (self.started) {
+        api->finalize();
+        self.started = NO;
+    }
+}
+
+- (void)ensureStartedIfNeeded {
+    if (self.started || self.pausedForExternalSync) { return; }
+    if (self.savedSharedDir.length == 0 || self.savedUserDir.length == 0) { return; }
+    [self startWithSharedDataDir:self.savedSharedDir userDataDir:self.savedUserDir];
+    if (self.activeSchemaId.length > 0 && self.sessionId) {
+        [self selectSchema:self.activeSchemaId];
+    }
 }
 
 - (BOOL)redeployWithSchema:(NSString *)schemaId {
@@ -64,25 +189,30 @@
     traits.user_data_dir = self.savedUserDir.UTF8String;
     traits.distribution_name = "MyRimeKeyboard";
     traits.distribution_code_name = "MyRimeKeyboard";
-    traits.distribution_version = "1.3";
+    traits.distribution_version = "1.7";
     traits.app_name = "rime.ios.custom";
 
     api->initialize(&traits);
     self.sessionId = api->create_session();
     self.started = YES;
+    self.pausedForExternalSync = NO;
 
     if (!self.sessionId) { return NO; }
     if (schemaId.length == 0) { return YES; }
 
     BOOL ok = api->select_schema(self.sessionId, schemaId.UTF8String) ? YES : NO;
-    if (!ok && ![schemaId isEqualToString:@"rime_frost"]) {
+    if (ok) {
+        self.activeSchemaId = schemaId;
+    } else if (![schemaId isEqualToString:@"rime_frost"]) {
         api->select_schema(self.sessionId, "rime_frost");
+        self.activeSchemaId = @"rime_frost";
         return NO;
     }
     return ok;
 }
 
 - (void)syncUserData {
+    [self ensureStartedIfNeeded];
     RimeApi *api = rime_get_api();
     if (!api || !self.started) { return; }
     if (api->sync_user_data) {
@@ -91,19 +221,23 @@
 }
 
 - (BOOL)selectSchema:(NSString *)schemaId {
+    [self ensureStartedIfNeeded];
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId) { return NO; }
-    return api->select_schema(self.sessionId, schemaId.UTF8String) ? YES : NO;
+    BOOL ok = api->select_schema(self.sessionId, schemaId.UTF8String) ? YES : NO;
+    if (ok) { self.activeSchemaId = schemaId; }
+    return ok;
 }
 
 - (BOOL)processKey:(int32_t)keycode modifiers:(int32_t)modifiers {
+    [self ensureStartedIfNeeded];
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId) { return NO; }
     return api->process_key(self.sessionId, keycode, modifiers) ? YES : NO;
 }
 
-/// 严格钳制在 [0, totalLen] 范围内移动拼音光标，禁止从末尾右滑绕回开头
 - (BOOL)moveCaretByOffset:(NSInteger)delta {
+    [self ensureStartedIfNeeded];
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId || delta == 0) { return NO; }
     if (!api->get_input || !api->get_caret_pos || !api->set_caret_pos) { return NO; }
@@ -123,13 +257,14 @@
 }
 
 - (BOOL)selectCandidateAtIndex:(NSInteger)index {
+    [self ensureStartedIfNeeded];
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId) { return NO; }
     return api->select_candidate_on_current_page(self.sessionId, (size_t)index) ? YES : NO;
 }
 
-/// 调用 librime 原生接口删除用户词典词条
 - (BOOL)deleteCandidateGlobal:(NSInteger)index {
+    [self ensureStartedIfNeeded];
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId || index < 0 || !api->delete_candidate) { return NO; }
     return api->delete_candidate(self.sessionId, (size_t)index) ? YES : NO;
@@ -148,27 +283,18 @@
         const char *raw = api->get_input(self.sessionId);
         return (raw != NULL && raw[0] != '\0');
     }
-    RIME_STRUCT(RimeContext, context);
-    BOOL composing = NO;
-    if (api->get_context(self.sessionId, &context)) {
-        composing = (context.composition.length > 0);
-        api->free_context(&context);
-    }
-    return composing;
+    ScopedRimeContext ctx(api);
+    return ctx.fetch(self.sessionId) && (ctx.get().composition.length > 0);
 }
 
 - (nullable NSString *)preeditText {
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId) { return nil; }
-    RIME_STRUCT(RimeContext, context);
-    NSString *result = nil;
-    if (api->get_context(self.sessionId, &context)) {
-        if (context.composition.preedit != NULL) {
-            result = [NSString stringWithUTF8String:context.composition.preedit];
-        }
-        api->free_context(&context);
+    ScopedRimeContext ctx(api);
+    if (ctx.fetch(self.sessionId) && ctx.get().composition.preedit != NULL) {
+        return [NSString stringWithUTF8String:ctx.get().composition.preedit];
     }
-    return result;
+    return nil;
 }
 
 - (nullable NSString *)rawInput {
@@ -182,51 +308,44 @@
 - (NSInteger)caretPosition {
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId) { return 0; }
-    RIME_STRUCT(RimeContext, context);
-    if (!api->get_context(self.sessionId, &context)) { return 0; }
+    ScopedRimeContext ctx(api);
+    if (!ctx.fetch(self.sessionId)) { return 0; }
 
-    NSInteger utf16Pos = 0;
-    if (context.composition.preedit && context.composition.cursor_pos > 0) {
-        int byteLen = context.composition.cursor_pos;
-        if (context.composition.length > 0 && byteLen > context.composition.length) {
-            byteLen = context.composition.length;
-        }
-        NSString *prefix = [[NSString alloc] initWithBytes:context.composition.preedit
-                                                    length:byteLen
+    const RimeComposition &comp = ctx.get().composition;
+    if (comp.preedit && comp.cursor_pos > 0) {
+        int byteLen = comp.cursor_pos;
+        if (comp.length > 0 && byteLen > comp.length) { byteLen = comp.length; }
+        NSString *prefix = [[NSString alloc] initWithBytes:comp.preedit
+                                                    length:(NSUInteger)byteLen
                                                   encoding:NSUTF8StringEncoding];
-        utf16Pos = prefix ? prefix.length : byteLen;
+        return prefix ? (NSInteger)prefix.length : byteLen;
     }
-    api->free_context(&context);
-    return utf16Pos;
+    return 0;
 }
 
 - (nullable NSString *)consumeCommitText {
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId) { return nil; }
-    RIME_STRUCT(RimeCommit, commit);
-    NSString *result = nil;
-    if (api->get_commit(self.sessionId, &commit)) {
-        if (commit.text != NULL) {
-            result = [NSString stringWithUTF8String:commit.text];
-        }
-        api->free_commit(&commit);
+    ScopedRimeCommit commit(api);
+    if (commit.fetch(self.sessionId) && commit.get().text != NULL) {
+        return [NSString stringWithUTF8String:commit.get().text];
     }
-    return result;
+    return nil;
 }
 
 - (NSArray<NSString *> *)candidates {
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId) { return @[]; }
     NSMutableArray<NSString *> *list = [NSMutableArray array];
-    RIME_STRUCT(RimeContext, context);
-    if (api->get_context(self.sessionId, &context)) {
-        for (int i = 0; i < context.menu.num_candidates; i++) {
-            const char *text = context.menu.candidates[i].text;
+    ScopedRimeContext ctx(api);
+    if (ctx.fetch(self.sessionId)) {
+        for (int i = 0; i < ctx.get().menu.num_candidates; i++) {
+            const char *text = ctx.get().menu.candidates[i].text;
             if (text != NULL) {
-                [list addObject:[NSString stringWithUTF8String:text]];
+                NSString *s = [NSString stringWithUTF8String:text];
+                if (s) { [list addObject:s]; }
             }
         }
-        api->free_context(&context);
     }
     return list;
 }
@@ -235,21 +354,7 @@
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId || limit <= 0) { return @[]; }
 
-    BOOL movedToEnd = NO;
-    size_t savedCaret = 0;
-    if (api->get_input && api->get_caret_pos && api->set_caret_pos) {
-        const char *rawInput = api->get_input(self.sessionId);
-        if (rawInput != NULL) {
-            size_t totalLen = strlen(rawInput);
-            savedCaret = api->get_caret_pos(self.sessionId);
-            if (savedCaret < totalLen) {
-                api->set_caret_pos(self.sessionId, totalLen);
-                movedToEnd = YES;
-            }
-        }
-    }
-
-    NSMutableArray<NSString *> *list = [NSMutableArray array];
+    NSMutableArray<NSString *> *list = [NSMutableArray arrayWithCapacity:(NSUInteger)limit];
     RimeCandidateListIterator iterator = {0};
     if (api->candidate_list_begin(self.sessionId, &iterator)) {
         while (api->candidate_list_next(&iterator) && (NSInteger)list.count < limit) {
@@ -260,23 +365,14 @@
         }
         api->candidate_list_end(&iterator);
     }
-
-    if (movedToEnd) { api->set_caret_pos(self.sessionId, savedCaret); }
     return list;
 }
 
+/// 严格按当前真实光标位置执行选词，禁止静默将中段光标拖回末尾导致索引与候选不匹配
 - (BOOL)selectCandidateGlobal:(NSInteger)index {
+    [self ensureStartedIfNeeded];
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId || index < 0) { return NO; }
-    if (api->get_input && api->get_caret_pos && api->set_caret_pos) {
-        const char *rawInput = api->get_input(self.sessionId);
-        if (rawInput != NULL) {
-            size_t totalLen = strlen(rawInput);
-            if (api->get_caret_pos(self.sessionId) < totalLen) {
-                api->set_caret_pos(self.sessionId, totalLen);
-            }
-        }
-    }
     return api->select_candidate(self.sessionId, (size_t)index) ? YES : NO;
 }
 
@@ -289,49 +385,39 @@
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId) { return snap; }
 
-    RIME_STRUCT(RimeCommit, commit);
-    if (api->get_commit(self.sessionId, &commit)) {
-        if (commit.text != NULL) {
-            snap.commitText = [NSString stringWithUTF8String:commit.text];
+    {
+        ScopedRimeCommit commit(api);
+        if (commit.fetch(self.sessionId) && commit.get().text != NULL) {
+            snap.commitText = [NSString stringWithUTF8String:commit.get().text];
         }
-        api->free_commit(&commit);
     }
 
-    RIME_STRUCT(RimeContext, context);
-    if (api->get_context(self.sessionId, &context)) {
-        if (context.composition.preedit != NULL) {
-            snap.preeditText = [NSString stringWithUTF8String:context.composition.preedit] ?: @"";
-            if (context.composition.cursor_pos > 0) {
-                int byteLen = context.composition.cursor_pos;
-                if (context.composition.length > 0 && byteLen > context.composition.length) {
-                    byteLen = context.composition.length;
+    {
+        ScopedRimeContext ctx(api);
+        if (ctx.fetch(self.sessionId)) {
+            const RimeComposition &comp = ctx.get().composition;
+            if (comp.preedit != NULL) {
+                snap.preeditText = [NSString stringWithUTF8String:comp.preedit] ?: @"";
+                if (comp.cursor_pos > 0) {
+                    int byteLen = comp.cursor_pos;
+                    if (comp.length > 0 && byteLen > comp.length) { byteLen = comp.length; }
+                    NSString *prefix = [[NSString alloc] initWithBytes:comp.preedit
+                                                                length:(NSUInteger)byteLen
+                                                              encoding:NSUTF8StringEncoding];
+                    snap.caretPosition = prefix ? (NSInteger)prefix.length : byteLen;
                 }
-                NSString *prefix = [[NSString alloc] initWithBytes:context.composition.preedit
-                                                            length:byteLen
-                                                          encoding:NSUTF8StringEncoding];
-                snap.caretPosition = prefix ? prefix.length : byteLen;
             }
         }
-        api->free_context(&context);
     }
 
-    BOOL movedToEnd = NO;
-    size_t savedCaret = 0;
     if (api->get_input) {
         const char *rawInput = api->get_input(self.sessionId);
         if (rawInput != NULL) {
             snap.rawInput = [NSString stringWithUTF8String:rawInput] ?: @"";
-            if (snap.preeditText.length > 0 && api->get_caret_pos && api->set_caret_pos) {
-                size_t totalLen = strlen(rawInput);
-                savedCaret = api->get_caret_pos(self.sessionId);
-                if (savedCaret < totalLen) {
-                    api->set_caret_pos(self.sessionId, totalLen);
-                    movedToEnd = YES;
-                }
-            }
         }
     }
 
+    // 直接基于当前真实光标位置读取候选词，保证候选列表与 selectCandidateGlobal(index) 100% 严格一致
     if (snap.preeditText.length > 0 && limit > 0) {
         NSMutableArray<NSString *> *list = [NSMutableArray arrayWithCapacity:(NSUInteger)limit];
         RimeCandidateListIterator iterator = {0};
@@ -347,9 +433,9 @@
         snap.candidates = list;
     }
 
-    if (movedToEnd) { api->set_caret_pos(self.sessionId, savedCaret); }
     return snap;
 }
+
 @end
 
 @implementation RimeSnapshot
