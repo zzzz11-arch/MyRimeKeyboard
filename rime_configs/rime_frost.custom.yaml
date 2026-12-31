@@ -10,22 +10,16 @@ patch:
   translator/enable_completion: true
   translator/initial_quality: 1.2
   speller/algebra/+:
+    # 后鼻音安全纠错（nh/nf 已移除防 ban+fa/kan+hao 跨音节吞并）
     - derive/([aeio])ng$/$1bg/
     - derive/([aeio])ng$/$1mg/
-    - derive/([aeio])ng$/$1nh/
-    - derive/([aeio])ng$/$1nf/
     - derive/([aeio])ng$/$1nv/
     - derive/^([zcs])h/$1g/
     - derive/^([zcs])h/$1j/
+    # 复韵母安全邻键误触（已移除 iw/ir/uw/ur/ap/op 杜绝 li+wen 变 lie 等跨音节劫持，由 Swift 端动态纠错兜底）
     - derive/a[io]$/au/
     - derive/ei$/eu/
     - derive/ei$/eo/
-    - derive/ao$/ap/
-    - derive/ou$/op/
-    - derive/ie$/iw/
-    - derive/ie$/ir/
-    - derive/ue$/uw/
-    - derive/ue$/ur/
     - derive/([aeio])ng$/$1gn/
     - derive/iang$/aing/
     - derive/iong$/oing/
