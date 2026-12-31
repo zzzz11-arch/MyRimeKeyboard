@@ -41,6 +41,8 @@ final class KeyboardSettings {
         static let quickPasteRetentionSeconds = "com.custom.ime.quickPasteRetentionSeconds.v17_2"
         static let lastSeenPasteCount = "com.custom.ime.lastSeenPasteCount.v17_2"
         static let lastSeenPasteTime = "com.custom.ime.lastSeenPasteTime.v17_2"
+        static let inlinePreeditEnabled = "com.custom.ime.inlinePreeditEnabled.v17_3"
+        static let selectionHomophoneEnabled = "com.custom.ime.selectionHomophoneEnabled.v17_3"
     }
 
     var fuzzyPinyinEnabled: Bool {
@@ -184,6 +186,16 @@ final class KeyboardSettings {
     var lastSeenPasteboardTimestamp: TimeInterval {
         get { defaults.object(forKey: Key.lastSeenPasteTime) as? TimeInterval ?? 0 }
         set { defaults.set(newValue, forKey: Key.lastSeenPasteTime) }
+    }
+    /// 内嵌拼音开关：true = 宿主输入框高亮 markedText（原生风格），false = 键盘顶栏独立拼音条 + 纯单次 insertText（彻底免疫小程序/WebView 残码）
+    var inlinePreeditEnabled: Bool {
+        get { defaults.object(forKey: Key.inlinePreeditEnabled) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Key.inlinePreeditEnabled) }
+    }
+    /// 选区反查同音/近音替换开关（选中 1~6 个纯汉字时在顶栏自动弹出同音与近音候选）
+    var selectionHomophoneEnabled: Bool {
+        get { defaults.object(forKey: Key.selectionHomophoneEnabled) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Key.selectionHomophoneEnabled) }
     }
     /// 按键音效模式（纯系统音频通道）：0 = 关闭，1 = 系统标准，2 = 清脆系统(1123)，3 = 沉稳系统(1104)
     var keySoundMode: Int {
@@ -1919,6 +1931,96 @@ final class CharToneLookup {
         lock.lock()
         cache.removeAll(keepingCapacity: false)
         lock.unlock()
+    }
+}
+
+// MARK: - v17.3 选区汉字离线反查拼音与近音扩展（支持普通话平翘舌/边鼻音/前后鼻音纠错）
+private enum SelectionHomophoneHelper {
+    static func isEligibleChineseSelection(_ text: String) -> Bool {
+        guard !text.isEmpty, text.count >= 1, text.count <= 6 else { return false }
+        for ch in text {
+            guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
+            let v = scalar.value
+            guard (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) else { return false }
+        }
+        return true
+    }
+
+    static func pinyinSyllables(for text: String) -> [String] {
+        var result: [String] = []
+        result.reserveCapacity(text.count)
+        for ch in text {
+            let mutable = NSMutableString(string: String(ch)) as CFMutableString
+            guard CFStringTransform(mutable, nil, kCFStringTransformMandarinLatin, false) else { return [] }
+            _ = CFStringTransform(mutable, nil, kCFStringTransformStripDiacritics, false)
+            let raw = (mutable as String).lowercased().replacingOccurrences(of: "ü", with: "v")
+            let cleaned = String(raw.filter { $0.isASCII && $0.isLetter })
+            guard !cleaned.isEmpty else { return [] }
+            result.append(cleaned)
+        }
+        return result
+    }
+
+    private static func nearVariants(of syl: String) -> [String] {
+        var out: [String] = []
+        func push(_ s: String) {
+            if !s.isEmpty && s != syl && !out.contains(s) { out.append(s) }
+        }
+        // 1) 平翘舌互换 (zh<->z, ch<->c, sh<->s)
+        if syl.hasPrefix("zh") { push("z" + syl.dropFirst(2)) }
+        else if syl.hasPrefix("ch") { push("c" + syl.dropFirst(2)) }
+        else if syl.hasPrefix("sh") { push("s" + syl.dropFirst(2)) }
+        else if syl.hasPrefix("z") && syl.count >= 2 { push("zh" + syl.dropFirst(1)) }
+        else if syl.hasPrefix("c") && syl.count >= 2 { push("ch" + syl.dropFirst(1)) }
+        else if syl.hasPrefix("s") && syl.count >= 2 { push("sh" + syl.dropFirst(1)) }
+
+        // 2) 边鼻音互换 (n<->l)
+        if syl.hasPrefix("n") && syl.count >= 2 { push("l" + syl.dropFirst(1)) }
+        else if syl.hasPrefix("l") && syl.count >= 2 { push("n" + syl.dropFirst(1)) }
+
+        // 3) 前后鼻音互换 (ang<->an, eng<->en, ing<->in)
+        if syl.hasSuffix("ang") { push(String(syl.dropLast(1))) }
+        else if syl.hasSuffix("an") { push(syl + "g") }
+        else if syl.hasSuffix("eng") { push(String(syl.dropLast(1))) }
+        else if syl.hasSuffix("en") { push(syl + "g") }
+        else if syl.hasSuffix("ing") { push(String(syl.dropLast(1))) }
+        else if syl.hasSuffix("in") { push(syl + "g") }
+
+        return out
+    }
+
+    static func buildQueries(for text: String, fuzzyAlreadyEnabled: Bool) -> [String] {
+        let syls = pinyinSyllables(for: text)
+        guard !syls.isEmpty else { return [] }
+        var queries: [String] = [syls.joined()]
+        if fuzzyAlreadyEnabled { return queries }
+
+        let maxExtra = 4
+        var extraCount = 0
+        // 优先变异末字与首字（语音同音误识最高发位置），控制总探测次数 <= 5 保证毫秒级响应
+        var order: [Int] = []
+        if syls.count == 1 {
+            order = [0]
+        } else {
+            order.append(syls.count - 1)
+            order.append(0)
+            if syls.count > 2 {
+                for i in 1..<(syls.count - 1) { order.append(i) }
+            }
+        }
+        for idx in order {
+            for v in nearVariants(of: syls[idx]) {
+                var mutated = syls
+                mutated[idx] = v
+                let q = mutated.joined()
+                if !queries.contains(q) {
+                    queries.append(q)
+                    extraCount += 1
+                    if extraCount >= maxExtra { return queries }
+                }
+            }
+        }
+        return queries
     }
 }
 
@@ -4337,6 +4439,9 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var currentEmojiMatches: [String] = []
     private var currentNextWordSuggestions: [String] = []
     private var postCommitEmojiSet: Set<String> = []
+    private var activeSelectionTarget: String = ""
+    private var selectionReplacementCandidates: [String] = []
+    private var selectionLookupGeneration: UInt64 = 0
     private var displayCandidates: [String] = []
 
     // 误选上屏退格撤回拼音（可开关 + 可调秒数）
@@ -4412,6 +4517,11 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var candidateBarTrailingConstraint: NSLayoutConstraint!
     private var undoCommitBannerWidthConstraint: NSLayoutConstraint!
     private let undoCommitDivider = UIView()
+
+    private let standalonePreeditBar = UIView()
+    private let standalonePreeditLabel = UILabel()
+    private let standalonePreeditDivider = UIView()
+    private var standalonePreeditHeightConstraint: NSLayoutConstraint!
 
     private let topBar = UIView()
     private let candidateBar = CandidateBarView()
@@ -4520,6 +4630,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         lastSentMarkedPreedit = ""
         lastSentMarkedCaret = -1
         clearCommitUndoState(refreshBar: false)
+        clearSelectionReplacement(refreshBar: false)
 
         softFeedback.prepare()
         rigidFeedback.prepare()
@@ -4598,6 +4709,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
         lastKnownBeforeContext = before
         adaptToInputTraitsIfNeeded(force: false)
+        updateSelectionHomophoneIfNeeded()
         refreshReturnKeyAppearance()
         updateEnglishAutoCapIfNeeded()
     }
@@ -4625,8 +4737,53 @@ final class CustomKeyboardViewController: UIInputViewController {
         return pending
     }
 
-    // MARK: - 跨进程 IPC 差量去重 setMarkedText（v17.1 移除多余 unmarkText，防小程序受控输入框固化原拼音）
+    // MARK: - 跨进程 IPC 差量去重 setMarkedText / 独立拼音条渲染（v17.3 支持关闭内嵌拼音防小程序残码）
+    private func updateStandalonePreeditDisplay(_ text: String, caret: Int) {
+        guard !settings.inlinePreeditEnabled else {
+            standalonePreeditLabel.attributedText = nil
+            standalonePreeditLabel.text = ""
+            standalonePreeditDivider.isHidden = true
+            return
+        }
+        if text.isEmpty {
+            standalonePreeditLabel.attributedText = nil
+            standalonePreeditLabel.text = ""
+            standalonePreeditDivider.isHidden = true
+            return
+        }
+        let utf16Len = text.utf16.count
+        let safeLoc = max(0, min(caret, utf16Len))
+        let nsStr = text as NSString
+        let left = nsStr.substring(to: safeLoc)
+        let right = nsStr.substring(from: safeLoc)
+        let attr = NSMutableAttributedString(
+            string: left,
+            attributes: [.font: UIFont.systemFont(ofSize: 13.5, weight: .medium), .foregroundColor: UIColor.label]
+        )
+        attr.append(NSAttributedString(
+            string: "│",
+            attributes: [.font: UIFont.systemFont(ofSize: 13.5, weight: .semibold), .foregroundColor: UIColor.systemBlue]
+        ))
+        attr.append(NSAttributedString(
+            string: right,
+            attributes: [.font: UIFont.systemFont(ofSize: 13.5, weight: .medium), .foregroundColor: UIColor.label]
+        ))
+        standalonePreeditLabel.attributedText = attr
+        standalonePreeditDivider.isHidden = false
+    }
+
     private func syncMarkedTextToHost(_ text: String, caret: Int) {
+        if !settings.inlinePreeditEnabled {
+            updateStandalonePreeditDisplay(text, caret: caret)
+            if !lastSentMarkedPreedit.isEmpty {
+                lastSelfEditTime = CACurrentMediaTime()
+                lastSentMarkedPreedit = ""
+                lastSentMarkedCaret = -1
+                textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+            }
+            return
+        }
+        updateStandalonePreeditDisplay("", caret: 0)
         if text == lastSentMarkedPreedit && caret == lastSentMarkedCaret { return }
         lastSelfEditTime = CACurrentMediaTime()
         lastSentMarkedPreedit = text
@@ -4656,10 +4813,11 @@ final class CustomKeyboardViewController: UIInputViewController {
         lastSelfEditTime = CACurrentMediaTime()
         let hadMarked = !lastSentMarkedPreedit.isEmpty
         let markedSnapshot = lastSentMarkedPreedit
-        // v17.1 原子替换：insertText 直接替换高亮 markedText，同步置空缓存避免后续重复发空 setMarkedText
+        // 提前同步置空本地缓存，避免后续状态复位重复发送空 setMarkedText
         lastSentMarkedPreedit = ""
         lastSentMarkedCaret = 0
 
+        var finalText = text
         if settings.panguSpacingEnabled && !isSecureField,
            let first = text.first,
            var before = textDocumentProxy.documentContextBeforeInput {
@@ -4670,13 +4828,21 @@ final class CustomKeyboardViewController: UIInputViewController {
                 // 白名单：处于网址/邮箱/小数/路径片段时不插入盘古空格
                 let inSpecialToken = before.hasSuffix("://") || before.hasSuffix("@") || before.hasSuffix("/") || before.hasSuffix(".")
                 if !inSpecialToken && ((isCJK(prev) && isASCIIAlnum(first)) || (isASCIIAlnum(prev) && isCJK(first))) {
-                    textDocumentProxy.insertText(" " + text)
-                    return text.count + 1
+                    finalText = " " + text
                 }
             }
         }
-        textDocumentProxy.insertText(text)
-        return text.count
+
+        if hadMarked {
+            // v17.2.1 微信小程序受控输入框专项修复：
+            // 实测部分小程序 <input> 忽略空串 setMarkedText("") 且 insertText 不会覆盖已有 markedText，
+            // 但非空 setMarkedText 可稳定原地替换前一次高亮拼音；因此先以非空定稿词覆盖 markedText，再 unmarkText 定稿
+            textDocumentProxy.setMarkedText(finalText, selectedRange: NSRange(location: finalText.utf16.count, length: 0))
+            textDocumentProxy.unmarkText()
+        } else {
+            textDocumentProxy.insertText(finalText)
+        }
+        return finalText.count
     }
 
     private func updateEnglishAutoCapIfNeeded() {
@@ -4747,7 +4913,18 @@ final class CustomKeyboardViewController: UIInputViewController {
         guard w > 0 else { return }
 
         let isLandscape = w > 500
-        let targetHeight: CGFloat = isLandscape ? 204 : 272
+        let extraPreeditH: CGFloat = settings.inlinePreeditEnabled ? 0 : 22
+        if abs(standalonePreeditHeightConstraint.constant - extraPreeditH) > 0.5 {
+            standalonePreeditHeightConstraint.constant = extraPreeditH
+        }
+        standalonePreeditBar.isHidden = settings.inlinePreeditEnabled
+            || isCandidatesExpanded
+            || !settingsOverlay.isHidden
+            || !swipeSymbolEditor.isHidden
+            || !clipboardOverlay.isHidden
+            || !bigBangOverlay.isHidden
+
+        let targetHeight: CGFloat = (isLandscape ? 204 : 272) + extraPreeditH
         if abs(keyboardHeightConstraint.constant - targetHeight) > 0.5 {
             keyboardHeightConstraint.constant = targetHeight
         }
@@ -4845,8 +5022,27 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
     }
 
-    // MARK: - 顶部栏（候选栏 + 快捷粘贴/验证码 + 动态左右换位剪贴板 + 大爆炸展开箭头）
+    // MARK: - 顶部栏（独立拼音条 + 候选栏 + 快捷粘贴/验证码 + 动态左右换位剪贴板 + 大爆炸展开箭头）
     private func setupTopBar() {
+        standalonePreeditBar.backgroundColor = .clear
+        standalonePreeditBar.clipsToBounds = true
+        standalonePreeditBar.isHidden = settings.inlinePreeditEnabled
+        standalonePreeditBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(standalonePreeditBar)
+
+        standalonePreeditLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+        standalonePreeditLabel.textColor = .label
+        standalonePreeditLabel.lineBreakMode = .byTruncatingHead
+        standalonePreeditLabel.translatesAutoresizingMaskIntoConstraints = false
+        standalonePreeditBar.addSubview(standalonePreeditLabel)
+
+        standalonePreeditDivider.backgroundColor = UIColor.separator.withAlphaComponent(0.25)
+        standalonePreeditDivider.isHidden = true
+        standalonePreeditDivider.translatesAutoresizingMaskIntoConstraints = false
+        standalonePreeditBar.addSubview(standalonePreeditDivider)
+
+        standalonePreeditHeightConstraint = standalonePreeditBar.heightAnchor.constraint(equalToConstant: settings.inlinePreeditEnabled ? 0 : 22)
+
         topBar.backgroundColor = .clear
         topBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(topBar)
@@ -4984,7 +5180,21 @@ final class CustomKeyboardViewController: UIInputViewController {
         applyUndoCommitPillStyle()
 
         NSLayoutConstraint.activate([
-            topBar.topAnchor.constraint(equalTo: view.topAnchor),
+            standalonePreeditBar.topAnchor.constraint(equalTo: view.topAnchor),
+            standalonePreeditBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            standalonePreeditBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            standalonePreeditHeightConstraint,
+
+            standalonePreeditLabel.leadingAnchor.constraint(equalTo: standalonePreeditBar.leadingAnchor, constant: 12),
+            standalonePreeditLabel.trailingAnchor.constraint(equalTo: standalonePreeditBar.trailingAnchor, constant: -12),
+            standalonePreeditLabel.centerYAnchor.constraint(equalTo: standalonePreeditBar.centerYAnchor),
+
+            standalonePreeditDivider.leadingAnchor.constraint(equalTo: standalonePreeditBar.leadingAnchor, constant: 10),
+            standalonePreeditDivider.trailingAnchor.constraint(equalTo: standalonePreeditBar.trailingAnchor, constant: -10),
+            standalonePreeditDivider.bottomAnchor.constraint(equalTo: standalonePreeditBar.bottomAnchor),
+            standalonePreeditDivider.heightAnchor.constraint(equalToConstant: 0.5),
+
+            topBar.topAnchor.constraint(equalTo: standalonePreeditBar.bottomAnchor),
             topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             topBar.heightAnchor.constraint(equalToConstant: 44),
@@ -5093,7 +5303,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         deleteConfirmBar.addSubview(confirmBtn)
 
         NSLayoutConstraint.activate([
-            deleteConfirmBar.topAnchor.constraint(equalTo: view.topAnchor),
+            deleteConfirmBar.topAnchor.constraint(equalTo: topBar.topAnchor),
             deleteConfirmBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             deleteConfirmBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             deleteConfirmBar.heightAnchor.constraint(equalToConstant: 44),
@@ -5292,6 +5502,10 @@ final class CustomKeyboardViewController: UIInputViewController {
         updateAdaptiveLayoutMetrics()
 
         if expanded {
+            if currentPreedit.isEmpty && !selectionReplacementCandidates.isEmpty {
+                expandedCandidateView.update(candidates: selectionReplacementCandidates, activeSyllable: nil, resetFilter: true)
+                return
+            }
             expandedFetchLimit = 48
             isFetchingMoreExpanded = false
             let gen = nextGeneration()
@@ -5754,6 +5968,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         if isEnglishMode == english { refreshLanguageUI(); return }
         isEnglishMode = english
         currentNextWordSuggestions = []
+        clearSelectionReplacement(refreshBar: false)
         clearCommitUndoState(refreshBar: false)
 
         if english && commitComposing && (!currentPreedit.isEmpty || hasPendingRimeOps) {
@@ -6344,6 +6559,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     // MARK: - 字母输入与后台队列异步 Rime 引擎
     private func handleLetterInput(primary: String, fallback: String?, edgeMargin: CGFloat = 10.0) {
+        clearSelectionReplacement(refreshBar: false)
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
         currentNextWordSuggestions = []
@@ -6679,6 +6895,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
 
         currentNextWordSuggestions = []
+        clearSelectionReplacement(refreshBar: false)
         clearCommitUndoState(refreshBar: false)
 
         if isEnglishMode || isSecureField {
@@ -6768,6 +6985,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
         currentNextWordSuggestions = []
+        clearSelectionReplacement(refreshBar: false)
         clearCommitUndoState(refreshBar: false)
 
         if isEnglishMode || isSecureField || (currentPreedit.isEmpty && !hasPendingRimeOps) {
@@ -6906,6 +7124,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     private func performBackspace() {
         currentNextWordSuggestions = []
+        clearSelectionReplacement(refreshBar: false)
         clearCommitUndoState(refreshBar: false)
         AdaptiveKeyBiasStore.shared.discardLastPending()
 
@@ -6953,6 +7172,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     private func insertDirectSymbol(_ sym: String, autoReturnToPinyin: Bool = false, triggerSound: Bool = true) {
+        clearSelectionReplacement(refreshBar: false)
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
         currentNextWordSuggestions = []
@@ -7295,8 +7515,106 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
     }
 
+    // MARK: - v17.3 选区反查同音/近音替换（方案 A）
+    private func clearSelectionReplacement(refreshBar: Bool) {
+        let hadAny = !activeSelectionTarget.isEmpty || !selectionReplacementCandidates.isEmpty
+        selectionLookupGeneration &+= 1
+        activeSelectionTarget = ""
+        selectionReplacementCandidates = []
+        if refreshBar && hadAny {
+            refreshTopBarState()
+        }
+    }
+
+    private func updateSelectionHomophoneIfNeeded() {
+        guard settings.selectionHomophoneEnabled,
+              !isSecureField,
+              !isEnglishMode,
+              mode == .pinyin,
+              currentPreedit.isEmpty,
+              !hasPendingRimeOps,
+              !isCandidatesExpanded else {
+            if !selectionReplacementCandidates.isEmpty || !activeSelectionTarget.isEmpty {
+                clearSelectionReplacement(refreshBar: currentPreedit.isEmpty)
+            }
+            return
+        }
+
+        let selected = textDocumentProxy.selectedText ?? ""
+        guard SelectionHomophoneHelper.isEligibleChineseSelection(selected) else {
+            clearSelectionReplacement(refreshBar: true)
+            return
+        }
+
+        if selected == activeSelectionTarget && !selectionReplacementCandidates.isEmpty {
+            return
+        }
+
+        activeSelectionTarget = selected
+        selectionLookupGeneration &+= 1
+        let lookupGen = selectionLookupGeneration
+        let targetLen = selected.count
+        let queries = SelectionHomophoneHelper.buildQueries(for: selected, fuzzyAlreadyEnabled: settings.fuzzyPinyinEnabled)
+        guard !queries.isEmpty else {
+            clearSelectionReplacement(refreshBar: true)
+            return
+        }
+
+        rimeQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard !self.rimeBridge.isComposing() else { return }
+
+            var exactLenMatches: [String] = []
+            var otherLenMatches: [String] = []
+            var seen = Set<String>([selected])
+
+            for (qIdx, query) in queries.enumerated() {
+                self.rimeBridge.clearComposition()
+                for scalar in query.unicodeScalars {
+                    _ = self.rimeBridge.processKey(Int32(scalar.value), modifiers: 0)
+                }
+                let fetchLimit = (qIdx == 0) ? 28 : 10
+                let snap = self.rimeBridge.fetchSnapshot(fetchLimit)
+                for cand in snap.candidates {
+                    guard cand.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }),
+                          seen.insert(cand).inserted else { continue }
+                    if cand.count == targetLen {
+                        exactLenMatches.append(cand)
+                    } else if qIdx == 0 && otherLenMatches.count < 8 {
+                        otherLenMatches.append(cand)
+                    }
+                }
+            }
+            self.rimeBridge.clearComposition()
+
+            let merged = Array((exactLenMatches + otherLenMatches).prefix(48))
+            DispatchQueue.main.async {
+                guard lookupGen == self.selectionLookupGeneration,
+                      self.currentPreedit.isEmpty,
+                      (self.textDocumentProxy.selectedText ?? "") == selected else { return }
+                let renderable = merged.filter { GlyphRenderabilityFilter.shared.isRenderable($0) }
+                self.selectionReplacementCandidates = renderable
+                self.refreshTopBarState()
+            }
+        }
+    }
+
     private func selectCandidate(at index: Int) {
         deleteConfirmBar.isHidden = true
+
+        // v17.3 选区同音/近音原地替换：直接用 insertText 覆盖高亮选区，不污染 Bigram 词频
+        if currentPreedit.isEmpty && !selectionReplacementCandidates.isEmpty {
+            guard index >= 0 && index < selectionReplacementCandidates.count else { return }
+            let replacement = selectionReplacementCandidates[index]
+            clearSelectionReplacement(refreshBar: false)
+            clearCommitUndoState(refreshBar: false)
+            triggerFeedback()
+            lastSelfEditTime = CACurrentMediaTime()
+            textDocumentProxy.insertText(replacement)
+            if isCandidatesExpanded { setExpandedCandidates(false) }
+            refreshTopBarState()
+            return
+        }
 
         if currentPreedit.isEmpty && !currentNextWordSuggestions.isEmpty {
             guard index >= 0 && index < currentNextWordSuggestions.count else { return }
@@ -7443,6 +7761,18 @@ final class CustomKeyboardViewController: UIInputViewController {
             undoCommitDivider.isHidden = true
             candidateBarLeadingConstraint.constant = 0
             candidateBarTrailingConstraint.constant = 0
+        } else if !selectionReplacementCandidates.isEmpty && !isSecureField && !isEnglishMode {
+            pasteBannerButton.isHidden = true
+            pasteBigBangButton.isHidden = true
+            pasteLeftDivider.isHidden = true
+            pasteRightDivider.isHidden = true
+            clipboardEntryButton.isHidden = true
+            undoCommitBannerButton.isHidden = true
+            undoCommitDivider.isHidden = true
+            candidateBarLeadingConstraint.constant = 0
+            candidateBarTrailingConstraint.constant = 0
+            candidateBar.isHidden = false
+            candidateBar.update(candidates: selectionReplacementCandidates, showExpandArrow: true, highlightFirst: true)
         } else if !currentNextWordSuggestions.isEmpty && !isSecureField && !isEnglishMode {
             pasteBannerButton.isHidden = true
             pasteBigBangButton.isHidden = true
@@ -7822,6 +8152,8 @@ final class CustomKeyboardViewController: UIInputViewController {
         stack.addArrangedSubview(makeToggleRow("英文句首自动大写", isOn: settings.autoCapEnglishEnabled, action: #selector(toggleAutoCapEnglish(_:))).row)
         stack.addArrangedSubview(makeToggleRow("Emoji 表情联想（候选第 2 位）", isOn: settings.emojiSuggestionEnabled, action: #selector(toggleEmoji(_:))).row)
         stack.addArrangedSubview(makeToggleRow("上屏后自学习二元联想", isOn: settings.nextWordPredictionEnabled, action: #selector(toggleNextWord(_:))).row)
+        stack.addArrangedSubview(makeToggleRow("内嵌拼音（关闭改用顶栏独立拼音条）", isOn: settings.inlinePreeditEnabled, action: #selector(toggleInlinePreedit(_:))).row)
+        stack.addArrangedSubview(makeToggleRow("选区反查同音/近音替换（1~6字）", isOn: settings.selectionHomophoneEnabled, action: #selector(toggleSelectionHomophone(_:))).row)
 
         // 退格撤回已上屏拼音：独立开关 + 时限滑块
         stack.addArrangedSubview(makeToggleRow("上屏撤回原拼音（气泡/退格左滑）", isOn: settings.undoCommitEnabled, action: #selector(toggleUndoCommit(_:))).row)
@@ -8056,6 +8388,23 @@ final class CustomKeyboardViewController: UIInputViewController {
     @objc private func toggleAutoCapEnglish(_ sender: UISwitch) { settings.autoCapEnglishEnabled = sender.isOn }
     @objc private func toggleEmoji(_ sender: UISwitch) { settings.emojiSuggestionEnabled = sender.isOn }
     @objc private func toggleNextWord(_ sender: UISwitch) { settings.nextWordPredictionEnabled = sender.isOn }
+    @objc private func toggleInlinePreedit(_ sender: UISwitch) {
+        settings.inlinePreeditEnabled = sender.isOn
+        clearComposingUI()
+        updateStandalonePreeditDisplay("", caret: 0)
+        updateAdaptiveLayoutMetrics()
+        view.setNeedsLayout()
+        settingsStatusLabel.text = sender.isOn
+            ? "已开启内嵌拼音（原生高亮模式）"
+            : "已切换顶栏独立拼音条（纯 insertText，免疫小程序残码）"
+    }
+    @objc private func toggleSelectionHomophone(_ sender: UISwitch) {
+        settings.selectionHomophoneEnabled = sender.isOn
+        if !sender.isOn { clearSelectionReplacement(refreshBar: true) }
+        settingsStatusLabel.text = sender.isOn
+            ? "已开启选区同音/近音替换（选中 1~6 个汉字自动触发）"
+            : "已关闭选区同音/近音替换"
+    }
     @objc private func toggleHideLanguageKey(_ sender: UISwitch) {
         settings.hideLanguageKeyEnabled = sender.isOn
         if sender.isOn && isEnglishMode && !isSecureField {
