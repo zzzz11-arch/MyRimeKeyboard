@@ -236,6 +236,7 @@ static void MyRimeDarwinCallback(CFNotificationCenterRef center,
     return api->process_key(self.sessionId, keycode, modifiers) ? YES : NO;
 }
 
+/// 严格钳制在 [0, totalLen] 范围内移动拼音光标，禁止从末尾右滑绕回开头
 - (BOOL)moveCaretByOffset:(NSInteger)delta {
     [self ensureStartedIfNeeded];
     RimeApi *api = rime_get_api();
@@ -350,9 +351,24 @@ static void MyRimeDarwinCallback(CFNotificationCenterRef center,
     return list;
 }
 
+/// 中段改字时临时移至整串末尾取全量候选词，取完后无损恢复原光标位置
 - (NSArray<NSString *> *)fetchCandidates:(NSInteger)limit {
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId || limit <= 0) { return @[]; }
+
+    BOOL movedToEnd = NO;
+    size_t savedCaret = 0;
+    if (api->get_input && api->get_caret_pos && api->set_caret_pos) {
+        const char *rawInput = api->get_input(self.sessionId);
+        if (rawInput != NULL) {
+            size_t totalLen = strlen(rawInput);
+            savedCaret = api->get_caret_pos(self.sessionId);
+            if (savedCaret < totalLen) {
+                api->set_caret_pos(self.sessionId, totalLen);
+                movedToEnd = YES;
+            }
+        }
+    }
 
     NSMutableArray<NSString *> *list = [NSMutableArray arrayWithCapacity:(NSUInteger)limit];
     RimeCandidateListIterator iterator = {0};
@@ -365,14 +381,25 @@ static void MyRimeDarwinCallback(CFNotificationCenterRef center,
         }
         api->candidate_list_end(&iterator);
     }
+
+    if (movedToEnd) { api->set_caret_pos(self.sessionId, savedCaret); }
     return list;
 }
 
-/// 严格按当前真实光标位置执行选词，禁止静默将中段光标拖回末尾导致索引与候选不匹配
+/// 选词或按空格前先将中段光标移至末尾，与 fetchSnapshot 全串候选索引 100% 对齐，改完中段字母直接按空格即可整句上屏
 - (BOOL)selectCandidateGlobal:(NSInteger)index {
     [self ensureStartedIfNeeded];
     RimeApi *api = rime_get_api();
     if (!api || !self.sessionId || index < 0) { return NO; }
+    if (api->get_input && api->get_caret_pos && api->set_caret_pos) {
+        const char *rawInput = api->get_input(self.sessionId);
+        if (rawInput != NULL) {
+            size_t totalLen = strlen(rawInput);
+            if (api->get_caret_pos(self.sessionId) < totalLen) {
+                api->set_caret_pos(self.sessionId, totalLen);
+            }
+        }
+    }
     return api->select_candidate(self.sessionId, (size_t)index) ? YES : NO;
 }
 
@@ -410,14 +437,24 @@ static void MyRimeDarwinCallback(CFNotificationCenterRef center,
         }
     }
 
+    // 保留输入框真实中段光标位置（snap.caretPosition），但临时移至全串末尾读取整串拼音候选词，取完后无损还原光标
+    BOOL movedToEnd = NO;
+    size_t savedCaret = 0;
     if (api->get_input) {
         const char *rawInput = api->get_input(self.sessionId);
         if (rawInput != NULL) {
             snap.rawInput = [NSString stringWithUTF8String:rawInput] ?: @"";
+            if (snap.preeditText.length > 0 && api->get_caret_pos && api->set_caret_pos) {
+                size_t totalLen = strlen(rawInput);
+                savedCaret = api->get_caret_pos(self.sessionId);
+                if (savedCaret < totalLen) {
+                    api->set_caret_pos(self.sessionId, totalLen);
+                    movedToEnd = YES;
+                }
+            }
         }
     }
 
-    // 直接基于当前真实光标位置读取候选词，保证候选列表与 selectCandidateGlobal(index) 100% 严格一致
     if (snap.preeditText.length > 0 && limit > 0) {
         NSMutableArray<NSString *> *list = [NSMutableArray arrayWithCapacity:(NSUInteger)limit];
         RimeCandidateListIterator iterator = {0};
@@ -433,6 +470,7 @@ static void MyRimeDarwinCallback(CFNotificationCenterRef center,
         snap.candidates = list;
     }
 
+    if (movedToEnd) { api->set_caret_pos(self.sessionId, savedCaret); }
     return snap;
 }
 
