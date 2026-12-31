@@ -28,6 +28,7 @@ final class KeyboardSettings {
         static let filterRareExpandedChars = "com.custom.ime.filterRareExpandedChars.v15"
         static let undoCommitEnabled = "com.custom.ime.undoCommitEnabled"
         static let undoCommitTimeout = "com.custom.ime.undoCommitTimeout"
+        static let undoCommitPillCompact = "com.custom.ime.undoCommitPillCompact.v17"
         static let cursorMoveSpeed = "com.custom.ime.cursorMoveSpeed"
         static let hapticLevel = "com.custom.ime.hapticLevel"
         static let hapticStyle = "com.custom.ime.hapticStyle.v17"
@@ -37,6 +38,9 @@ final class KeyboardSettings {
         static let oneHandedMode = "com.custom.ime.oneHandedMode"
         static let hideLanguageKey = "com.custom.ime.hideLanguageKeyEnabled"
         static let lastDismissedPasteCount = "com.custom.ime.lastDismissedPasteCount"
+        static let quickPasteRetentionSeconds = "com.custom.ime.quickPasteRetentionSeconds.v17_2"
+        static let lastSeenPasteCount = "com.custom.ime.lastSeenPasteCount.v17_2"
+        static let lastSeenPasteTime = "com.custom.ime.lastSeenPasteTime.v17_2"
     }
 
     var fuzzyPinyinEnabled: Bool {
@@ -88,13 +92,18 @@ final class KeyboardSettings {
         get { defaults.object(forKey: Key.undoCommitEnabled) as? Bool ?? true }
         set { defaults.set(newValue, forKey: Key.undoCommitEnabled) }
     }
-    /// 退格撤回有效秒数 0.5 ~ 5.0（默认 1.5s）
+    /// 退格撤回有效秒数 0.5 ~ 5.0（默认 2.0s）
     var undoCommitTimeout: Double {
         get {
             let v = defaults.object(forKey: Key.undoCommitTimeout) as? Double ?? 2.0
             return max(0.5, min(5.0, v))
         }
         set { defaults.set(max(0.5, min(5.0, newValue)), forKey: Key.undoCommitTimeout) }
+    }
+    /// 撤回拼音气泡尺寸：true = 紧凑(58pt「↩ 撤回」), false = 标准(92pt「↩ 撤回拼音」)
+    var undoCommitPillCompact: Bool {
+        get { defaults.object(forKey: Key.undoCommitPillCompact) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Key.undoCommitPillCompact) }
     }
     /// 光标滑动速度 1.0(慢) ~ 5.0(快)（默认 3.0）
     var cursorMoveSpeed: Float {
@@ -159,6 +168,22 @@ final class KeyboardSettings {
     var lastDismissedPasteboardChangeCount: Int {
         get { defaults.object(forKey: Key.lastDismissedPasteCount) as? Int ?? -1 }
         set { defaults.set(newValue, forKey: Key.lastDismissedPasteCount) }
+    }
+    /// 快捷粘贴横幅保留时长（秒）：默认 60 秒，可选 30 / 60 / 180 / 300 秒
+    var quickPasteRetentionSeconds: Double {
+        get {
+            let v = defaults.object(forKey: Key.quickPasteRetentionSeconds) as? Double ?? 60.0
+            return max(15.0, min(300.0, v))
+        }
+        set { defaults.set(max(15.0, min(300.0, newValue)), forKey: Key.quickPasteRetentionSeconds) }
+    }
+    var lastSeenPasteboardChangeCount: Int {
+        get { defaults.object(forKey: Key.lastSeenPasteCount) as? Int ?? -1 }
+        set { defaults.set(newValue, forKey: Key.lastSeenPasteCount) }
+    }
+    var lastSeenPasteboardTimestamp: TimeInterval {
+        get { defaults.object(forKey: Key.lastSeenPasteTime) as? TimeInterval ?? 0 }
+        set { defaults.set(newValue, forKey: Key.lastSeenPasteTime) }
     }
     /// 按键音效模式（纯系统音频通道）：0 = 关闭，1 = 系统标准，2 = 清脆系统(1123)，3 = 沉稳系统(1104)
     var keySoundMode: Int {
@@ -4311,6 +4336,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var currentSplitProbeSpacedPinyin: String? = nil
     private var currentEmojiMatches: [String] = []
     private var currentNextWordSuggestions: [String] = []
+    private var postCommitEmojiSet: Set<String> = []
     private var displayCandidates: [String] = []
 
     // 误选上屏退格撤回拼音（可开关 + 可调秒数）
@@ -4335,6 +4361,7 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var pendingPasteboardChangeCount: Int = -1
     private var pendingPasteBannerText: String?
     private var pendingPasteVerifiedCode: String?
+    private var pasteboardPollTimer: Timer?
 
     // 删除键分段加速连删 + 上滑清空/下滑恢复 + 顶部撤销条
     private var backspaceTimer: Timer?
@@ -4382,6 +4409,9 @@ final class CustomKeyboardViewController: UIInputViewController {
     private var clipboardLeadingConstraint: NSLayoutConstraint!
     private var clipboardTrailingConstraint: NSLayoutConstraint!
     private var candidateBarLeadingConstraint: NSLayoutConstraint!
+    private var candidateBarTrailingConstraint: NSLayoutConstraint!
+    private var undoCommitBannerWidthConstraint: NSLayoutConstraint!
+    private let undoCommitDivider = UIView()
 
     private let topBar = UIView()
     private let candidateBar = CandidateBarView()
@@ -4498,12 +4528,14 @@ final class CustomKeyboardViewController: UIInputViewController {
         if settings.keySoundMode != 0 { KeyboardSoundEngine.shared.prepareIfNeeded() }
         adaptToInputTraitsIfNeeded(force: false)
         checkPasteboardOnAppear()
+        startPasteboardPolling()
         refreshReturnKeyAppearance()
         updateEnglishAutoCapIfNeeded()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        stopPasteboardPolling()
         backspaceTimer?.invalidate()
         backspaceTimer = nil
         clearCommitUndoState(refreshBar: false)
@@ -4549,13 +4581,19 @@ final class CustomKeyboardViewController: UIInputViewController {
                 lastClearedText = nil
                 undoClearBannerButton.isHidden = true
             }
-            if !currentPreedit.isEmpty && !hasPendingRimeOps {
-                let bothEmpty = (before?.isEmpty ?? true) && (after?.isEmpty ?? true)
-                let jumpedToOtherContext = (lastKnownBeforeContext != nil && before != lastKnownBeforeContext && !(before ?? "").hasSuffix(currentPreedit))
-                if bothEmpty || jumpedToOtherContext {
+            let bothEmpty = (before?.isEmpty ?? true) && (after?.isEmpty ?? true)
+            let jumpedToOtherContext = (lastKnownBeforeContext != nil && before != lastKnownBeforeContext && !(before ?? "").hasSuffix(currentPreedit))
+            if bothEmpty || jumpedToOtherContext {
+                if !currentNextWordSuggestions.isEmpty {
+                    currentNextWordSuggestions = []
+                    postCommitEmojiSet.removeAll()
+                }
+                if !currentPreedit.isEmpty && !hasPendingRimeOps {
                     AdaptiveKeyBiasStore.shared.clearPending()
                     clearComposingUI()
                 }
+                checkPasteboardOnAppear()
+                refreshTopBarState()
             }
         }
         lastKnownBeforeContext = before
@@ -4587,7 +4625,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         return pending
     }
 
-    // MARK: - 跨进程 IPC 差量去重 setMarkedText
+    // MARK: - 跨进程 IPC 差量去重 setMarkedText（v17.1 移除多余 unmarkText，防小程序受控输入框固化原拼音）
     private func syncMarkedTextToHost(_ text: String, caret: Int) {
         if text == lastSentMarkedPreedit && caret == lastSentMarkedCaret { return }
         lastSelfEditTime = CACurrentMediaTime()
@@ -4595,7 +4633,6 @@ final class CustomKeyboardViewController: UIInputViewController {
         lastSentMarkedCaret = caret
         if text.isEmpty {
             textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
-            textDocumentProxy.unmarkText()
         } else {
             let safeLoc = max(0, min(caret, text.utf16.count))
             textDocumentProxy.setMarkedText(text, selectedRange: NSRange(location: safeLoc, length: 0))
@@ -4617,15 +4654,25 @@ final class CustomKeyboardViewController: UIInputViewController {
     private func insertTextWithPangu(_ text: String) -> Int {
         guard !text.isEmpty else { return 0 }
         lastSelfEditTime = CACurrentMediaTime()
+        let hadMarked = !lastSentMarkedPreedit.isEmpty
+        let markedSnapshot = lastSentMarkedPreedit
+        // v17.1 原子替换：insertText 直接替换高亮 markedText，同步置空缓存避免后续重复发空 setMarkedText
+        lastSentMarkedPreedit = ""
+        lastSentMarkedCaret = 0
+
         if settings.panguSpacingEnabled && !isSecureField,
            let first = text.first,
-           let before = textDocumentProxy.documentContextBeforeInput,
-           let prev = before.last {
-            // 白名单：处于网址/邮箱/小数/路径片段时不插入盘古空格
-            let inSpecialToken = before.hasSuffix("://") || before.hasSuffix("@") || before.hasSuffix("/") || before.hasSuffix(".")
-            if !inSpecialToken && ((isCJK(prev) && isASCIIAlnum(first)) || (isASCIIAlnum(prev) && isCJK(first))) {
-                textDocumentProxy.insertText(" " + text)
-                return text.count + 1
+           var before = textDocumentProxy.documentContextBeforeInput {
+            if hadMarked && before.hasSuffix(markedSnapshot) {
+                before = String(before.dropLast(markedSnapshot.count))
+            }
+            if let prev = before.last {
+                // 白名单：处于网址/邮箱/小数/路径片段时不插入盘古空格
+                let inSpecialToken = before.hasSuffix("://") || before.hasSuffix("@") || before.hasSuffix("/") || before.hasSuffix(".")
+                if !inSpecialToken && ((isCJK(prev) && isASCIIAlnum(first)) || (isASCIIAlnum(prev) && isCJK(first))) {
+                    textDocumentProxy.insertText(" " + text)
+                    return text.count + 1
+                }
             }
         }
         textDocumentProxy.insertText(text)
@@ -4881,8 +4928,7 @@ final class CustomKeyboardViewController: UIInputViewController {
         undoClearBannerButton.addTarget(self, action: #selector(handleUndoClearTap), for: .touchUpInside)
         topBar.addSubview(undoClearBannerButton)
 
-        // 上屏后顶部左侧短暂出现的「↩ 撤回拼音」胶囊（与退格左滑共用同一套撤回逻辑）
-        undoCommitBannerButton.setTitle("↩ 撤回拼音", for: .normal)
+        // v17.1 上屏后顶部右侧短暂出现的撤回拼音胶囊（不遮挡最左首位联想词，支持紧凑/标准双尺寸切换）
         undoCommitBannerButton.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .medium)
         undoCommitBannerButton.setTitleColor(.systemBlue, for: .normal)
         undoCommitBannerButton.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1.0, alpha: 0.16) : UIColor(white: 1.0, alpha: 0.94) }
@@ -4896,6 +4942,12 @@ final class CustomKeyboardViewController: UIInputViewController {
         undoCommitBannerButton.translatesAutoresizingMaskIntoConstraints = false
         undoCommitBannerButton.addTarget(self, action: #selector(handleUndoCommitAction), for: .touchUpInside)
         topBar.addSubview(undoCommitBannerButton)
+
+        undoCommitDivider.backgroundColor = UIColor.separator.withAlphaComponent(0.32)
+        undoCommitDivider.isUserInteractionEnabled = false
+        undoCommitDivider.isHidden = true
+        undoCommitDivider.translatesAutoresizingMaskIntoConstraints = false
+        topBar.addSubview(undoCommitDivider)
 
         // 九宫格数字键盘专属顶栏
         numpadTopBar.isHidden = true
@@ -4927,6 +4979,9 @@ final class CustomKeyboardViewController: UIInputViewController {
         clipboardTrailingConstraint = clipboardEntryButton.trailingAnchor.constraint(equalTo: topBar.trailingAnchor)
         clipboardTrailingConstraint.isActive = true
         candidateBarLeadingConstraint = candidateBar.leadingAnchor.constraint(equalTo: topBar.leadingAnchor)
+        candidateBarTrailingConstraint = candidateBar.trailingAnchor.constraint(equalTo: topBar.trailingAnchor)
+        undoCommitBannerWidthConstraint = undoCommitBannerButton.widthAnchor.constraint(equalToConstant: settings.undoCommitPillCompact ? 58 : 92)
+        applyUndoCommitPillStyle()
 
         NSLayoutConstraint.activate([
             topBar.topAnchor.constraint(equalTo: view.topAnchor),
@@ -4937,7 +4992,7 @@ final class CustomKeyboardViewController: UIInputViewController {
             candidateBar.topAnchor.constraint(equalTo: topBar.topAnchor),
             candidateBar.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
             candidateBarLeadingConstraint,
-            candidateBar.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
+            candidateBarTrailingConstraint,
 
             pasteBannerButton.topAnchor.constraint(equalTo: topBar.topAnchor),
             pasteBannerButton.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
@@ -4973,10 +5028,15 @@ final class CustomKeyboardViewController: UIInputViewController {
             undoClearBannerButton.heightAnchor.constraint(equalToConstant: 32),
             undoClearBannerButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 200),
 
-            undoCommitBannerButton.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 8),
+            undoCommitBannerButton.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -8),
             undoCommitBannerButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
             undoCommitBannerButton.heightAnchor.constraint(equalToConstant: 32),
-            undoCommitBannerButton.widthAnchor.constraint(equalToConstant: 92),
+            undoCommitBannerWidthConstraint,
+
+            undoCommitDivider.trailingAnchor.constraint(equalTo: undoCommitBannerButton.leadingAnchor, constant: -5),
+            undoCommitDivider.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            undoCommitDivider.widthAnchor.constraint(equalToConstant: 0.5),
+            undoCommitDivider.heightAnchor.constraint(equalToConstant: 20),
 
 
             numpadTopBar.topAnchor.constraint(equalTo: topBar.topAnchor),
@@ -4995,6 +5055,12 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     @objc private func handleUndoClearTap() {
         restoreClearedText()
+    }
+
+    private func applyUndoCommitPillStyle() {
+        let compact = settings.undoCommitPillCompact
+        undoCommitBannerButton.setTitle(compact ? "↩ 撤回" : "↩ 撤回拼音", for: .normal)
+        undoCommitBannerWidthConstraint?.constant = compact ? 58 : 92
     }
 
     // MARK: - 长按候选词删除确认条（同时支持删除自造词与 Rime 用户词典词条）
@@ -5109,7 +5175,9 @@ final class CustomKeyboardViewController: UIInputViewController {
         clipboardOverlay.onSelectText = { [weak self] text in
             guard let self = self else { return }
             self.triggerFeedback()
-            self.dismissPasteBannerIfNeeded()
+            if text == self.pendingPasteBannerText {
+                self.dismissPasteBannerIfNeeded()
+            }
             self.textDocumentProxy.insertText(text)
             self.clipboardOverlay.isHidden = true
             self.updateAdaptiveLayoutMetrics()
@@ -5154,6 +5222,8 @@ final class CustomKeyboardViewController: UIInputViewController {
                 self.pendingPasteBannerText = selectedText
                 self.pendingPasteVerifiedCode = VerificationCodeDetector.extractCode(from: selectedText)
                 self.pendingPasteboardChangeCount = newCount
+                self.settings.lastSeenPasteboardChangeCount = newCount
+                self.settings.lastSeenPasteboardTimestamp = Date().timeIntervalSince1970
             }
             self.setBigBangVisible(false)
         }
@@ -5184,6 +5254,7 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     @objc private func handleOpenClipboard() {
         triggerFeedback()
+        checkPasteboardOnAppear()
         clipboardOverlay.reload()
         clipboardOverlay.isHidden = false
         view.bringSubviewToFront(clipboardOverlay)
@@ -5699,8 +5770,12 @@ final class CustomKeyboardViewController: UIInputViewController {
                 DispatchQueue.main.async {
                     guard self.isLatestGeneration(gen) else { return }
                     self.appliedGeneration = gen
-                    self.resetComposingStateOnMain()
-                    if !raw.isEmpty { self.insertTextWithPangu(raw) }
+                    if !raw.isEmpty {
+                        self.insertTextWithPangu(raw)
+                        self.resetComposingStateOnMain(clearMarkedText: false)
+                    } else {
+                        self.resetComposingStateOnMain(clearMarkedText: true)
+                    }
                     self.updateEnglishAutoCapIfNeeded()
                 }
             }
@@ -5750,7 +5825,6 @@ final class CustomKeyboardViewController: UIInputViewController {
         case .began:
             TouchDiagnosticLogger.shared.markFunctionResolved("bksp")
             clearAllActiveLetterTouchesWithoutCommit()
-            dismissPasteBannerIfNeeded()
             clearCommitUndoState(refreshBar: false)
             backspaceStartPoint = loc
             backspaceSwipeHandled = false
@@ -6270,7 +6344,6 @@ final class CustomKeyboardViewController: UIInputViewController {
 
     // MARK: - 字母输入与后台队列异步 Rime 引擎
     private func handleLetterInput(primary: String, fallback: String?, edgeMargin: CGFloat = 10.0) {
-        dismissPasteBannerIfNeeded()
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
         currentNextWordSuggestions = []
@@ -6552,8 +6625,12 @@ final class CustomKeyboardViewController: UIInputViewController {
                         DispatchQueue.main.async {
                             guard self.isLatestGeneration(gen) else { return }
                             self.appliedGeneration = gen
-                            self.resetComposingStateOnMain()
-                            if !capWord.isEmpty { self.insertTextWithPangu(capWord) }
+                            if !capWord.isEmpty {
+                                self.insertTextWithPangu(capWord)
+                                self.resetComposingStateOnMain(clearMarkedText: false)
+                            } else {
+                                self.resetComposingStateOnMain(clearMarkedText: true)
+                            }
                         }
                         return
                     }
@@ -6593,7 +6670,6 @@ final class CustomKeyboardViewController: UIInputViewController {
         TouchDiagnosticLogger.shared.markFunctionResolved("space")
         guard !isTrackpadMode else { return }
         flushAllActiveLetterTouches(reason: "fn_rollover")
-        dismissPasteBannerIfNeeded()
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
 
@@ -6623,14 +6699,12 @@ final class CustomKeyboardViewController: UIInputViewController {
                     DispatchQueue.main.async {
                         guard self.isLatestGeneration(gen) else { return }
                         self.appliedGeneration = gen
-                        self.resetComposingStateOnMain()
                         let insertedCnt = self.insertTextWithPangu(customWord)
+                        self.resetComposingStateOnMain(clearMarkedText: false)
                         self.recordCommitUndo(committedText: customWord, insertedCount: insertedCnt, rawPinyin: rawKey)
                         if !self.isSecureField {
                             self.recordBigramTransitionIfNeeded(newWord: customWord)
-                            if self.settings.nextWordPredictionEnabled {
-                                self.currentNextWordSuggestions = NextWordPredictor.shared.predictions(after: customWord)
-                            }
+                            self.currentNextWordSuggestions = self.buildPostCommitSuggestions(after: customWord)
                         }
                         self.refreshTopBarState()
                     }
@@ -6691,7 +6765,6 @@ final class CustomKeyboardViewController: UIInputViewController {
     @objc private func handleReturnTap() {
         TouchDiagnosticLogger.shared.markFunctionResolved("ret")
         flushAllActiveLetterTouches(reason: "fn_rollover")
-        dismissPasteBannerIfNeeded()
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
         currentNextWordSuggestions = []
@@ -6719,8 +6792,12 @@ final class CustomKeyboardViewController: UIInputViewController {
                 DispatchQueue.main.async {
                     guard self.isLatestGeneration(gen) else { return }
                     self.appliedGeneration = gen
-                    self.resetComposingStateOnMain()
-                    if !raw.isEmpty { self.insertTextWithPangu(raw) }
+                    if !raw.isEmpty {
+                        self.insertTextWithPangu(raw)
+                        self.resetComposingStateOnMain(clearMarkedText: false)
+                    } else {
+                        self.resetComposingStateOnMain(clearMarkedText: true)
+                    }
                 }
             } else {
                 DispatchQueue.main.async {
@@ -6820,7 +6897,6 @@ final class CustomKeyboardViewController: UIInputViewController {
         TouchDiagnosticLogger.shared.markFunctionResolved("bksp")
         flushAllActiveLetterTouches(reason: "fn_rollover")
         _ = TouchDiagnosticLogger.shared.recordBackspaceTap()
-        dismissPasteBannerIfNeeded()
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
         // 单点退格永远只删 1 个字，并立即取消撤回胶囊，彻底避免「借词取字」误触
@@ -6877,7 +6953,6 @@ final class CustomKeyboardViewController: UIInputViewController {
     }
 
     private func insertDirectSymbol(_ sym: String, autoReturnToPinyin: Bool = false, triggerSound: Bool = true) {
-        dismissPasteBannerIfNeeded()
         undoClearBannerButton.isHidden = true
         deleteConfirmBar.isHidden = true
         currentNextWordSuggestions = []
@@ -6922,8 +6997,12 @@ final class CustomKeyboardViewController: UIInputViewController {
                 DispatchQueue.main.async {
                     guard self.isLatestGeneration(gen) else { return }
                     self.appliedGeneration = gen
-                    self.resetComposingStateOnMain()
-                    if !mergedCommit.isEmpty { self.insertTextWithPangu(mergedCommit) }
+                    if !mergedCommit.isEmpty {
+                        self.insertTextWithPangu(mergedCommit)
+                        self.resetComposingStateOnMain(clearMarkedText: false)
+                    } else {
+                        self.resetComposingStateOnMain(clearMarkedText: true)
+                    }
                     insertFinalSymbol()
                 }
             }
@@ -6945,7 +7024,6 @@ final class CustomKeyboardViewController: UIInputViewController {
         let rawBeforeClear = activeCompositionRaw.isEmpty ? currentRawInput : activeCompositionRaw
 
         if let committed = snap.commitText, !committed.isEmpty {
-            syncMarkedTextToHost("", caret: 0)
             let insertedCnt = insertTextWithPangu(committed)
             committedWord = committed
             AdaptiveKeyBiasStore.shared.commitPending(isLandscape: view.bounds.width > 500)
@@ -6991,8 +7069,8 @@ final class CustomKeyboardViewController: UIInputViewController {
             activeCompositionSpaced = ""
             activeSelectionSteps = 0
             if isCandidatesExpanded { setExpandedCandidates(false) }
-            if let word = committedWord, !isSecureField, settings.nextWordPredictionEnabled {
-                currentNextWordSuggestions = NextWordPredictor.shared.predictions(after: word)
+            if let word = committedWord, !isSecureField {
+                currentNextWordSuggestions = buildPostCommitSuggestions(after: word)
             }
         } else {
             currentNextWordSuggestions = []
@@ -7162,8 +7240,36 @@ final class CustomKeyboardViewController: UIInputViewController {
         displayCandidates = entries.map { $0.text }
     }
 
-    private func resetComposingStateOnMain() {
-        syncMarkedTextToHost("", caret: 0)
+    /// v17.1 上屏后联想词构建：保留二元文字联想，并在第 2 位（或无文字联想时的第 1 位）自动挂接关联 Emoji
+    private func buildPostCommitSuggestions(after word: String) -> [String] {
+        guard !isSecureField, !isEnglishMode, !word.isEmpty else {
+            postCommitEmojiSet.removeAll()
+            return []
+        }
+        var result: [String] = settings.nextWordPredictionEnabled
+            ? NextWordPredictor.shared.predictions(after: word)
+            : []
+        if settings.emojiSuggestionEnabled {
+            let emojis = EmojiLookup.shared.emojis(for: word, allowTailFallback: true, limit: 2)
+                .filter { GlyphRenderabilityFilter.shared.isRenderable($0) && !result.contains($0) }
+            postCommitEmojiSet = Set(emojis)
+            if !emojis.isEmpty {
+                let insertPos = min(1, result.count)
+                result.insert(contentsOf: emojis, at: insertPos)
+            }
+        } else {
+            postCommitEmojiSet.removeAll()
+        }
+        return result
+    }
+
+    private func resetComposingStateOnMain(clearMarkedText: Bool = true) {
+        if clearMarkedText {
+            syncMarkedTextToHost("", caret: 0)
+        } else {
+            lastSentMarkedPreedit = ""
+            lastSentMarkedCaret = 0
+        }
         currentPreedit = ""; currentRawInput = ""
         currentLexiconMatches = []; currentUserPhraseMatches = []; currentDynamicShortcuts = []
         currentRimeCandidates = []; currentCorrectedCandidates = []; currentPromotedCorrections = []
@@ -7197,9 +7303,16 @@ final class CustomKeyboardViewController: UIInputViewController {
             clearCommitUndoState(refreshBar: false)
             triggerFeedback()
             let word = currentNextWordSuggestions[index]
+            let isPostCommitEmoji = postCommitEmojiSet.contains(word)
             insertTextWithPangu(word)
-            if !isSecureField { recordBigramTransitionIfNeeded(newWord: word) }
-            currentNextWordSuggestions = settings.nextWordPredictionEnabled ? NextWordPredictor.shared.predictions(after: word) : []
+            if isPostCommitEmoji {
+                // 点选上屏后的关联 Emoji：不污染 Bigram 词频，点完自动收起联想栏
+                currentNextWordSuggestions = []
+                postCommitEmojiSet.removeAll()
+            } else {
+                if !isSecureField { recordBigramTransitionIfNeeded(newWord: word) }
+                currentNextWordSuggestions = buildPostCommitSuggestions(after: word)
+            }
             refreshTopBarState()
             return
         }
@@ -7243,17 +7356,15 @@ final class CustomKeyboardViewController: UIInputViewController {
                 DispatchQueue.main.async {
                     guard let self = self, self.isLatestGeneration(gen) else { return }
                     self.appliedGeneration = gen
-                    self.resetComposingStateOnMain()
                     let insertedCnt = self.insertTextWithPangu(finalCommitWord)
+                    self.resetComposingStateOnMain(clearMarkedText: false)
                     AdaptiveKeyBiasStore.shared.commitPending(isLandscape: self.view.bounds.width > 500)
                     if !self.isSecureField && !rawKey.isEmpty {
                         self.recordCommitUndo(committedText: finalCommitWord, insertedCount: insertedCnt, rawPinyin: rawKey)
                     }
                     if !self.isSecureField {
                         self.recordBigramTransitionIfNeeded(newWord: finalCommitWord)
-                        if self.settings.nextWordPredictionEnabled {
-                            self.currentNextWordSuggestions = NextWordPredictor.shared.predictions(after: finalCommitWord)
-                        }
+                        self.currentNextWordSuggestions = self.buildPostCommitSuggestions(after: finalCommitWord)
                     }
                     self.refreshTopBarState()
                 }
@@ -7300,7 +7411,9 @@ final class CustomKeyboardViewController: UIInputViewController {
             clipboardEntryButton.isHidden = true
             undoClearBannerButton.isHidden = true
             undoCommitBannerButton.isHidden = true
+            undoCommitDivider.isHidden = true
             candidateBarLeadingConstraint.constant = 0
+            candidateBarTrailingConstraint.constant = 0
             return
         }
         numpadTopBar.isHidden = true
@@ -7314,7 +7427,9 @@ final class CustomKeyboardViewController: UIInputViewController {
             clipboardEntryButton.isHidden = true
             undoClearBannerButton.isHidden = true
             undoCommitBannerButton.isHidden = true
+            undoCommitDivider.isHidden = true
             candidateBarLeadingConstraint.constant = 0
+            candidateBarTrailingConstraint.constant = 0
             candidateBar.isHidden = false
             candidateBar.update(candidates: displayCandidates, showExpandArrow: true, highlightFirst: true)
         } else if !undoClearBannerButton.isHidden {
@@ -7325,7 +7440,9 @@ final class CustomKeyboardViewController: UIInputViewController {
             pasteRightDivider.isHidden = true
             clipboardEntryButton.isHidden = true
             undoCommitBannerButton.isHidden = true
+            undoCommitDivider.isHidden = true
             candidateBarLeadingConstraint.constant = 0
+            candidateBarTrailingConstraint.constant = 0
         } else if !currentNextWordSuggestions.isEmpty && !isSecureField && !isEnglishMode {
             pasteBannerButton.isHidden = true
             pasteBigBangButton.isHidden = true
@@ -7334,15 +7451,21 @@ final class CustomKeyboardViewController: UIInputViewController {
             clipboardEntryButton.isHidden = true
             let showUndoPill = isCommitUndoActive()
             undoCommitBannerButton.isHidden = !showUndoPill
-            candidateBarLeadingConstraint.constant = showUndoPill ? 104 : 0
+            undoCommitDivider.isHidden = !showUndoPill
+            candidateBarLeadingConstraint.constant = 0
+            let pillW: CGFloat = settings.undoCommitPillCompact ? 58 : 92
+            candidateBarTrailingConstraint.constant = showUndoPill ? -(pillW + 16) : 0
             candidateBar.isHidden = false
             candidateBar.update(candidates: currentNextWordSuggestions, showExpandArrow: false, highlightFirst: false)
         } else {
             let showUndoPill = isCommitUndoActive()
             undoCommitBannerButton.isHidden = !showUndoPill
+            undoCommitDivider.isHidden = true
             candidateBarLeadingConstraint.constant = 0
+            candidateBarTrailingConstraint.constant = 0
             candidateBar.isHidden = true
-            clipboardEntryButton.isHidden = isSecureField
+            // 撤回胶囊短暂显示在右侧时临时让位剪贴板图标，避免重叠
+            clipboardEntryButton.isHidden = isSecureField || showUndoPill
             updatePasteBannerVisibility()
             settingsBadgeDot?.isHidden = !TouchDiagnosticLogger.shared.shouldShowFullReminder
         }
@@ -7407,7 +7530,56 @@ final class CustomKeyboardViewController: UIInputViewController {
         }
     }
 
-    // MARK: - 剪贴板单次采集、验证码识别与顶部按钮动态左右换位
+    // MARK: - 剪贴板实时感知（v17.2 持久化 TTL 保留 + 点一次即消 + 跨聊天不丢失 + 0.8s 轻量轮询适配 Lovox）
+    private func effectiveQuickPasteTTL(isOTP: Bool) -> TimeInterval {
+        let configured = settings.quickPasteRetentionSeconds
+        return isOTP ? min(60.0, configured) : configured
+    }
+
+    private func startPasteboardPolling() {
+        stopPasteboardPolling()
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            guard self.hasFullAccess,
+                  !self.isSecureField,
+                  self.currentPreedit.isEmpty,
+                  !self.isCandidatesExpanded,
+                  self.settingsOverlay.isHidden,
+                  self.swipeSymbolEditor.isHidden,
+                  self.clipboardOverlay.isHidden,
+                  self.bigBangOverlay.isHidden else { return }
+
+            let count = UIPasteboard.general.changeCount
+            // 1) 若当前已有待粘贴横幅，检查是否超过保留时长（默认 60 秒），超时自动消失（已保留在剪贴板历史中）
+            if self.pendingPasteBannerText != nil && self.pendingPasteboardChangeCount == count {
+                let firstSeen = self.settings.lastSeenPasteboardTimestamp
+                let ttl = self.effectiveQuickPasteTTL(isOTP: self.pendingPasteVerifiedCode != nil)
+                if firstSeen > 0 && (Date().timeIntervalSince1970 - firstSeen) >= ttl {
+                    self.dismissPasteBannerIfNeeded()
+                    self.refreshTopBarState()
+                    return
+                }
+            }
+
+            // 2) 后台检测到外部 App（如 Lovox）写入新文本：清掉旧联想并立即弹出快捷粘贴横幅
+            if count != self.pendingPasteboardChangeCount && count != self.settings.lastDismissedPasteboardChangeCount {
+                if !self.currentNextWordSuggestions.isEmpty {
+                    self.currentNextWordSuggestions = []
+                    self.postCommitEmojiSet.removeAll()
+                }
+                self.checkPasteboardOnAppear()
+                self.refreshTopBarState()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pasteboardPollTimer = timer
+    }
+
+    private func stopPasteboardPolling() {
+        pasteboardPollTimer?.invalidate()
+        pasteboardPollTimer = nil
+    }
+
     private func checkPasteboardOnAppear() {
         guard hasFullAccess, !isSecureField else {
             pendingPasteBannerText = nil
@@ -7420,6 +7592,24 @@ final class CustomKeyboardViewController: UIInputViewController {
         let count = pb.changeCount
 
         if count == settings.lastDismissedPasteboardChangeCount {
+            pendingPasteBannerText = nil
+            pendingPasteVerifiedCode = nil
+            pendingPasteboardChangeCount = -1
+            updatePasteBannerVisibility()
+            return
+        }
+
+        let now = Date().timeIntervalSince1970
+        let isBrandNewCount = (count != settings.lastSeenPasteboardChangeCount)
+        if isBrandNewCount {
+            settings.lastSeenPasteboardChangeCount = count
+            settings.lastSeenPasteboardTimestamp = now
+        }
+        let elapsed = max(0, now - settings.lastSeenPasteboardTimestamp)
+
+        // 若该条剪贴板已超过设定的快捷粘贴保留时长，则不再弹出顶栏横幅（但普通文本已保存在剪贴板历史中）
+        if !isBrandNewCount && elapsed >= settings.quickPasteRetentionSeconds {
+            settings.lastDismissedPasteboardChangeCount = count
             pendingPasteBannerText = nil
             pendingPasteVerifiedCode = nil
             pendingPasteboardChangeCount = -1
@@ -7449,14 +7639,18 @@ final class CustomKeyboardViewController: UIInputViewController {
 
             if pb.hasStrings, let str = pb.string, !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let otp = VerificationCodeDetector.extractCode(from: str)
-                // 短信验证码仅作临时横幅展示并在 60 秒后自动擦除，严禁写入 20 条持久化历史
+                let ttl = effectiveQuickPasteTTL(isOTP: otp != nil)
+                if !isBrandNewCount && elapsed >= ttl {
+                    settings.lastDismissedPasteboardChangeCount = count
+                    pendingPasteBannerText = nil
+                    pendingPasteVerifiedCode = nil
+                    pendingPasteboardChangeCount = -1
+                    updatePasteBannerVisibility()
+                    return
+                }
+                // 短信验证码仅作临时横幅展示，严禁写入 20 条持久化历史；普通文本自动保留在剪贴板历史中
                 if otp == nil {
                     ClipboardStore.shared.add(str)
-                } else {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 60.0) { [weak self] in
-                        guard let self = self, self.pendingPasteboardChangeCount == count else { return }
-                        self.dismissPasteBannerIfNeeded()
-                    }
                 }
                 pendingPasteBannerText = str
                 pendingPasteVerifiedCode = otp
@@ -7558,8 +7752,12 @@ final class CustomKeyboardViewController: UIInputViewController {
                 DispatchQueue.main.async {
                     guard self.isLatestGeneration(gen) else { return }
                     self.appliedGeneration = gen
-                    self.resetComposingStateOnMain()
-                    if !pre.isEmpty { self.insertTextWithPangu(pre) }
+                    if !pre.isEmpty {
+                        self.insertTextWithPangu(pre)
+                        self.resetComposingStateOnMain(clearMarkedText: false)
+                    } else {
+                        self.resetComposingStateOnMain(clearMarkedText: true)
+                    }
                 }
             }
         }
@@ -7636,6 +7834,29 @@ final class CustomKeyboardViewController: UIInputViewController {
         undoTimeoutSlider = undoSl
         undoSl.isEnabled = settings.undoCommitEnabled
         stack.addArrangedSubview(undoRow)
+
+        let undoSizeRow = UIStackView()
+        undoSizeRow.axis = .horizontal; undoSizeRow.alignment = .center
+        let undoSizeLbl = UILabel(); undoSizeLbl.text = "撤回气泡大小（右置）"; undoSizeLbl.font = .systemFont(ofSize: 14)
+        let undoSizeSeg = UISegmentedControl(items: ["标准", "紧凑"])
+        undoSizeSeg.selectedSegmentIndex = settings.undoCommitPillCompact ? 1 : 0
+        undoSizeSeg.addTarget(self, action: #selector(changeUndoCommitPillSize(_:)), for: .valueChanged)
+        undoSizeRow.addArrangedSubview(undoSizeLbl); undoSizeRow.addArrangedSubview(undoSizeSeg)
+        stack.addArrangedSubview(undoSizeRow)
+
+        // v17.2 快捷粘贴保留时长调节（未点粘贴前跨聊天保留，点一次即消且保留在剪贴板历史）
+        let pasteTTLRow = UIStackView()
+        pasteTTLRow.axis = .horizontal; pasteTTLRow.alignment = .center
+        let pasteTTLLbl = UILabel(); pasteTTLLbl.text = "快捷粘贴保留"; pasteTTLLbl.font = .systemFont(ofSize: 14)
+        let pasteTTLSeg = UISegmentedControl(items: ["30秒", "1分钟", "3分钟", "5分钟"])
+        let curTTL = settings.quickPasteRetentionSeconds
+        if curTTL <= 45 { pasteTTLSeg.selectedSegmentIndex = 0 }
+        else if curTTL <= 120 { pasteTTLSeg.selectedSegmentIndex = 1 }
+        else if curTTL <= 240 { pasteTTLSeg.selectedSegmentIndex = 2 }
+        else { pasteTTLSeg.selectedSegmentIndex = 3 }
+        pasteTTLSeg.addTarget(self, action: #selector(changeQuickPasteRetention(_:)), for: .valueChanged)
+        pasteTTLRow.addArrangedSubview(pasteTTLLbl); pasteTTLRow.addArrangedSubview(pasteTTLSeg)
+        stack.addArrangedSubview(pasteTTLRow)
 
         // 按键上滑输数字/标点开关 + 自定义编辑入口
         stack.addArrangedSubview(makeToggleRow("主面板按键上滑输数字/标点", isOn: settings.swipeUpSymbolEnabled, action: #selector(toggleSwipeUpSymbol(_:))).row)
@@ -7853,6 +8074,23 @@ final class CustomKeyboardViewController: UIInputViewController {
         let stepped = (Double(sender.value) * 10.0).rounded() / 10.0
         settings.undoCommitTimeout = stepped
         undoTimeoutLabel?.text = String(format: "撤回有效时限：%.1f 秒", stepped)
+    }
+
+    @objc private func changeUndoCommitPillSize(_ sender: UISegmentedControl) {
+        settings.undoCommitPillCompact = (sender.selectedSegmentIndex == 1)
+        applyUndoCommitPillStyle()
+        refreshTopBarState()
+        settingsStatusLabel.text = settings.undoCommitPillCompact
+            ? "撤回气泡已切换为紧凑尺寸（右侧 58pt）"
+            : "撤回气泡已切换为标准尺寸（右侧 92pt）"
+    }
+
+    @objc private func changeQuickPasteRetention(_ sender: UISegmentedControl) {
+        let presets: [Double] = [30, 60, 180, 300]
+        let names = ["30 秒", "1 分钟", "3 分钟", "5 分钟"]
+        let idx = max(0, min(presets.count - 1, sender.selectedSegmentIndex))
+        settings.quickPasteRetentionSeconds = presets[idx]
+        settingsStatusLabel.text = "快捷粘贴横幅将保留 \(names[idx])（点一次后自动隐藏）"
     }
 
     private func setupSwipeSymbolEditorOverlay() {
